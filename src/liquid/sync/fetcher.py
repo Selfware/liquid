@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any
 
-import httpx  # noqa: TC002
+import httpx
 
 from liquid.cache.key import compute_cache_key
 from liquid.cache.ttl import parse_cache_control
@@ -13,30 +13,36 @@ from liquid.exceptions import (
     RateLimitError,
     Recovery,
     ServiceDownError,
+    SyncRuntimeError,
     ToolCall,
+    VaultError,
 )
 from liquid.models.schema import Endpoint  # noqa: TC001
 from liquid.sync.pagination import NoPagination, PaginationStrategy
 from liquid.sync.selector import RecordSelector
+from liquid.transport import FetchContext, get_driver
 
 if TYPE_CHECKING:
+    from liquid.auth.schemes import AuthScheme
     from liquid.protocols import CacheStore, Vault
     from liquid.sync.rate_limiter import RateLimiter
     from liquid.telemetry import TelemetryCollector
 
 
 class FetchResult:
-    __slots__ = ("next_cursor", "raw_response", "records")
+    __slots__ = ("evolution_signals", "next_cursor", "raw_response", "records")
 
     def __init__(
         self,
         records: list[dict[str, Any]],
         next_cursor: str | None,
         raw_response: httpx.Response | None,
+        evolution_signals: list[Any] | None = None,
     ) -> None:
         self.records = records
         self.next_cursor = next_cursor
         self.raw_response = raw_response
+        self.evolution_signals = evolution_signals or []
 
 
 class Fetcher:
@@ -73,6 +79,8 @@ class Fetcher:
         auth_ref: str,
         cursor: str | None = None,
         extra_params: dict[str, Any] | None = None,
+        auth_scheme: AuthScheme | None = None,
+        expected_api_version: str | None = None,
     ) -> FetchResult:
         params = self.pagination.get_request_params(cursor)
         if extra_params:
@@ -89,10 +97,14 @@ class Fetcher:
 
         cache_key: str | None = None
         if cache_active and self.cache is not None:
+            # HTTP pagination folds the cursor into ``params`` already; protocols
+            # whose driver manages its own cursor (e.g. GraphQL) don't, so include
+            # it explicitly to keep distinct pages from colliding in the cache.
+            key_params = params if endpoint.protocol == "http" else {**params, "__cursor__": cursor}
             cache_key = compute_cache_key(
                 adapter_id=self.adapter_id or "",
                 endpoint_path=endpoint.path,
-                params=params,
+                params=key_params,
                 method=endpoint.method,
             )
             cached = await self.cache.get(cache_key)
@@ -103,8 +115,19 @@ class Fetcher:
                     raw_response=None,
                 )
 
-        auth_value = await self.vault.get(auth_ref)
-        headers = {**self.extra_headers, "Authorization": f"Bearer {auth_value}"}
+        headers = dict(self.extra_headers)
+        auth: httpx.Auth | None = None
+        if auth_scheme is not None:
+            auth = await auth_scheme.build_httpx_auth(self.vault, auth_ref)
+        else:
+            # Default bearer from the vault. Public/no-auth APIs have no stored
+            # credential — fall back to an unauthenticated request rather than
+            # failing the fetch.
+            try:
+                auth_value = await self.vault.get(auth_ref)
+                headers["Authorization"] = f"Bearer {auth_value}"
+            except VaultError:
+                pass
 
         url = f"{base_url.rstrip('/')}{endpoint.path}"
 
@@ -112,66 +135,241 @@ class Fetcher:
         if self.rate_limiter is not None and self.respect_rate_limit:
             await self.rate_limiter.acquire(rate_key)
 
-        start_time = time.perf_counter()
-        response = await self.http_client.request(
-            method=endpoint.method,
-            url=url,
+        driver = get_driver(endpoint.protocol)
+        ctx = FetchContext(
+            endpoint=endpoint,
+            base_url=base_url,
             params=params,
             headers=headers,
+            cursor=cursor,
+            selector=self.selector,
+            pagination=self.pagination,
+            vault=self.vault,
+            auth_ref=auth_ref,
+            auth=auth,
+            auth_scheme=auth_scheme,
+            http_client=self.http_client,
         )
+
+        start_time = time.perf_counter()
+        wire = await driver.fetch(ctx)
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
         if self.rate_limiter is not None:
-            await self.rate_limiter.observe_response(rate_key, response)
+            await self.rate_limiter.observe_response(rate_key, wire)
 
         if self.telemetry is not None:
             await self.telemetry.record(
                 url=url,
-                status_code=response.status_code,
-                headers=dict(response.headers),
+                status_code=wire.status_code,
+                headers=wire.headers,
                 response_time_ms=elapsed_ms,
             )
 
-        _check_response(response)
+        # Map an error status to a recovery exception. HTTP-shaped protocols keep
+        # the exact prior semantics by checking the raw httpx.Response; other
+        # protocols use the normalized status the driver reported.
+        if isinstance(wire.raw, httpx.Response):
+            _check_response(wire.raw)
+        else:
+            _check_status(wire.status_code, wire.error_body or "", wire.headers)
 
-        data = response.json()
-        records = self.selector.select(data)
-        next_cursor = self.pagination.extract_next_cursor(response)
+        from liquid.evolution import extract_signals
 
-        result = FetchResult(records=records, next_cursor=next_cursor, raw_response=response)
+        signals = extract_signals(
+            wire.headers,
+            endpoint=endpoint.path,
+            expected_version=expected_api_version,
+        )
+
+        records = wire.records
+        next_cursor = wire.next_cursor
+
+        result = FetchResult(
+            records=records,
+            next_cursor=next_cursor,
+            raw_response=wire.raw if isinstance(wire.raw, httpx.Response) else None,
+            evolution_signals=signals,
+        )
 
         if cache_active and cache_key is not None and self.cache is not None:
-            ttl = _resolve_ttl(override_ttl, response)
+            ttl = _resolve_ttl(override_ttl, wire.headers)
             if ttl > 0:
                 await self.cache.set(
                     cache_key,
                     {
                         "records": records,
                         "next_cursor": next_cursor,
-                        "status_code": response.status_code,
+                        "status_code": wire.status_code,
                     },
                     ttl,
                 )
 
         return result
 
+    async def write(
+        self,
+        endpoint: Endpoint,
+        base_url: str,
+        auth_ref: str,
+        *,
+        op: str,
+        values: dict[str, Any] | None = None,
+        where: dict[str, Any] | None = None,
+        auth_scheme: AuthScheme | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        """Perform one write (INSERT / UPDATE / DELETE) via the endpoint's driver.
 
-def _resolve_ttl(override_ttl: int | None, response: httpx.Response) -> int:
+        Mirrors :meth:`fetch` for the reverse direction: builds a
+        :class:`~liquid.transport.WriteContext`, dispatches to the driver's
+        ``write``, and maps an error status onto the shared recovery exceptions.
+        The driver must support writes (DB drivers do; wire protocols don't).
+        """
+        from liquid.transport import WriteContext, get_driver, supports_write
+
+        driver = get_driver(endpoint.protocol)
+        if not supports_write(driver):
+            raise SyncRuntimeError(
+                f"The {endpoint.protocol!r} driver is read-only — writes are not supported here.",
+                recovery=Recovery(hint="Writes are supported for SQL database endpoints.", retry_safe=False),
+            )
+
+        auth: httpx.Auth | None = None
+        if auth_scheme is not None:
+            auth = await auth_scheme.build_httpx_auth(self.vault, auth_ref)
+
+        rate_key = f"{self.adapter_id or 'anon'}:{endpoint.path}"
+        if self.rate_limiter is not None and self.respect_rate_limit:
+            await self.rate_limiter.acquire(rate_key)
+
+        ctx = WriteContext(
+            endpoint=endpoint,
+            base_url=base_url,
+            op=op,
+            values=values or {},
+            where=where or {},
+            vault=self.vault,
+            auth_ref=auth_ref,
+            auth=auth,
+            auth_scheme=auth_scheme,
+            http_client=self.http_client,
+            idempotency_key=idempotency_key,
+        )
+
+        start_time = time.perf_counter()
+        wire = await driver.write(ctx)
+        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+
+        if self.telemetry is not None:
+            await self.telemetry.record(
+                url=f"{base_url.rstrip('/')}{endpoint.path}",
+                status_code=wire.status_code,
+                headers=wire.headers,
+                response_time_ms=elapsed_ms,
+            )
+
+        if isinstance(wire.raw, httpx.Response):
+            _check_response(wire.raw)
+        else:
+            _check_status(wire.status_code, wire.error_body or "", wire.headers)
+        return wire
+
+    async def sense(
+        self,
+        endpoint: Endpoint,
+        base_url: str,
+        auth_ref: str,
+        *,
+        cursor: str | None = None,
+        extra_params: dict[str, Any] | None = None,
+        poll_interval: float = 2.0,
+        max_events: int | None = None,
+        max_seconds: float | None = None,
+        auth_scheme: AuthScheme | None = None,
+    ) -> Any:
+        """Perceive a live stream of events from an endpoint — the afferent path.
+
+        Mirrors :meth:`fetch`/:meth:`write` for the continuous direction: builds a
+        :class:`~liquid.transport.SenseContext`, dispatches to the driver's
+        ``sense`` (which must implement :class:`~liquid.transport.SenseDriver`),
+        and yields :class:`~liquid.transport.SenseEvent`s. Returns an async
+        iterator; consume with ``async for``.
+        """
+        from liquid.transport import SenseContext, get_driver, supports_sense
+
+        driver = get_driver(endpoint.protocol)
+        if not supports_sense(driver):
+            raise SyncRuntimeError(
+                f"The {endpoint.protocol!r} driver can't perceive — sense() is not supported here.",
+                recovery=Recovery(
+                    hint=(
+                        "sense() needs an event/stream endpoint (SQL tables, Redis, "
+                        "WebSocket, SSE/NDJSON, MCP, html_scrape grids)."
+                    ),
+                    retry_safe=False,
+                ),
+            )
+
+        auth: httpx.Auth | None = None
+        if auth_scheme is not None:
+            auth = await auth_scheme.build_httpx_auth(self.vault, auth_ref)
+
+        ctx = SenseContext(
+            endpoint=endpoint,
+            base_url=base_url,
+            params=extra_params or {},
+            vault=self.vault,
+            auth_ref=auth_ref,
+            cursor=cursor,
+            poll_interval=poll_interval,
+            max_events=max_events,
+            max_seconds=max_seconds,
+            auth=auth,
+            auth_scheme=auth_scheme,
+            http_client=self.http_client,
+        )
+
+        async def _iter() -> Any:
+            async for event in driver.sense(ctx):
+                yield event
+
+        return _iter()
+
+
+def _resolve_ttl(override_ttl: int | None, headers: dict[str, str]) -> int:
     """Determine TTL: override > Cache-Control header > default (0)."""
     if override_ttl is not None and override_ttl > 0:
         return override_ttl
-    header_ttl = parse_cache_control(response.headers.get("cache-control"))
+    header_ttl = parse_cache_control(headers.get("cache-control"))
     if header_ttl is not None:
         return header_ttl
     return 0
 
 
 def _check_response(response: httpx.Response) -> None:
+    """Map an HTTP response to a recovery exception (preserves raise_for_status)."""
     if response.is_success:
         return
+    _check_status(response.status_code, response.text[:500], dict(response.headers), raw=response)
 
-    status = response.status_code
-    text = response.text[:500]
+
+def _check_status(
+    status: int,
+    text: str,
+    headers: dict[str, str],
+    *,
+    raw: httpx.Response | None = None,
+) -> None:
+    """Protocol-agnostic error mapping from a normalized (status, body, headers).
+
+    Drivers report a status code mapped onto HTTP-like semantics so every
+    protocol surfaces the same recovery exceptions. For HTTP, ``raw`` is passed
+    so the unhandled-status fallthrough preserves httpx's ``raise_for_status``.
+    """
+    if status < 400:
+        return
+
     details = {"status": status, "body": text}
 
     if status == 401:
@@ -197,7 +395,7 @@ def _check_response(response: httpx.Response) -> None:
             details=details,
         )
     if status == 429:
-        retry_after = response.headers.get("retry-after")
+        retry_after = headers.get("retry-after")
         retry_after_s = float(retry_after) if retry_after else None
         raise RateLimitError(
             f"Rate limited: {text}",
@@ -234,4 +432,12 @@ def _check_response(response: httpx.Response) -> None:
             details=details,
         )
 
-    response.raise_for_status()
+    # Unhandled 4xx. For HTTP preserve httpx's HTTPStatusError; for other
+    # protocols there's no raw response — surface a generic service error.
+    if raw is not None:
+        raw.raise_for_status()
+    raise ServiceDownError(
+        f"Request failed ({status}): {text}",
+        recovery=Recovery(hint=f"Upstream returned {status}.", retry_safe=False),
+        details=details,
+    )

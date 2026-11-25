@@ -1,33 +1,42 @@
 # Quickstart
 
-Liquid connects AI agents to any API. Point it at a URL, describe the data you want, and Liquid handles discovery, auth classification, field mapping, and a deterministic runtime — no LLM call per fetch.
+Liquid connects AI agents to any interface — web APIs, other agents (MCP/A2A), and databases. Point it at a URL or DSN, describe the data you want, and Liquid handles discovery, auth classification, and field mapping — so you never hand-write or maintain a connector, and it self-heals when the upstream changes.
 
 ## Install
 
 ```bash
-pip install liquid-api
+pip install liquid-api               # core + the bundled MCP server (liquid-mcp) + MCP discovery
 
 # Optional extras
-pip install "liquid-api[browser]"   # Playwright-backed discovery fallback
-pip install "liquid-api[mcp]"       # MCP discovery strategy
+pip install "liquid-api[gemini]"     # Google Gemini backend
+pip install "liquid-api[anthropic]"  # Anthropic backend
+pip install "liquid-api[litellm]"    # any of 100+ providers via LiteLLM
+pip install "liquid-api[browser]"    # Playwright-backed discovery fallback
+pip install "liquid-api[pg]"         # Postgres / pgvector (also: mysql, neo4j, duckdb, mssql, mongodb, redis)
 ```
 
-Liquid is LLM-agnostic. Bring your own Anthropic / OpenAI / local model and wrap it behind the `LLMBackend` protocol (one async `chat(...)` method — see `EXTENDING.md`).
+Liquid ships **built-in LLM backends** — set `OPENAI_API_KEY` (or `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`, or a local `OPENAI_BASE_URL`) and call `llm_from_env()`. Reach any of 100+ providers with `LiteLLMBackend`, or bring your own by wrapping any function with `CallableBackend` or implementing the one-method `LLMBackend` protocol (see `EXTENDING.md`).
+
+## Run as an MCP server
+
+```bash
+pip install liquid-api
+export OPENAI_API_KEY=sk-...        # or GEMINI_API_KEY / ANTHROPIC_API_KEY / local OPENAI_BASE_URL
+liquid-mcp                          # or: python -m liquid.mcp_server
+```
+
+Exposes the in-process engine to any MCP client (tools: `liquid_connect`, `liquid_fetch`, `liquid_query`, `liquid_estimate`, `liquid_discover`, `liquid_list_adapters`; `fetch`/`query` return a `_meta` block with latency/records). Adapters and credentials persist under `~/.liquid`. See the README "Run as an MCP server" for client config.
 
 ## 30 seconds
 
 ```python
 import asyncio
-from liquid import Liquid
+from liquid import Liquid, llm_from_env
 from liquid._defaults import CollectorSink, InMemoryAdapterRegistry, InMemoryVault
-
-class MyLLM:
-    async def chat(self, messages, tools=None):
-        ...  # call your provider, return a LLMResponse
 
 async def main():
     liquid = Liquid(
-        llm=MyLLM(),
+        llm=llm_from_env(),   # picks OpenAI / Gemini / Anthropic / local from env
         vault=InMemoryVault(),
         sink=CollectorSink(),
         registry=InMemoryAdapterRegistry(),
@@ -222,7 +231,7 @@ result = await liquid.execute_intent(
 )
 ```
 
-Ten canonical intents ship today: `charge_customer`, `refund_charge`, `create_customer`, `update_customer`, `send_email`, `post_message`, `create_ticket`, `close_ticket`, `list_orders`, `cancel_order`. See `liquid.CANONICAL_INTENTS` for the full catalog. An adapter opts in by providing an `IntentConfig` binding it to a specific action or endpoint; the runtime handles the field translation.
+71 canonical intents ship today — e.g. `charge_customer`, `refund_charge`, `create_customer`, `update_customer`, `send_email`, `send_message`, `create_ticket`, `close_ticket`, `list_orders`, `cancel_order`. See `liquid.CANONICAL_INTENTS` for the full catalog. An adapter opts in by providing an `IntentConfig` binding it to a specific action or endpoint; the runtime handles the field translation.
 
 For shape consistency across every API, turn on output normalization:
 
@@ -252,6 +261,31 @@ result = await liquid.execute_batch(
 )
 # result.results, result.succeeded, result.failed
 ```
+
+## No-LLM runtime — discover once, sync forever
+
+AI participates only at **setup** (discovery + field mapping). Once you have an
+`AdapterConfig`, the runtime is pure HTTP + deterministic transforms — no model
+call per fetch, no provider cost, reproducible behavior. Persist the adapter and
+reload it into a `Liquid` built with `llm=None`:
+
+```python
+# --- setup run (needs an LLM once) ---
+adapter = await liquid.get_or_create(url=..., target_model=..., credentials=...)
+Path("adapter.json").write_text(json.dumps(adapter.model_dump(by_alias=True, mode="json")))
+
+# --- every run after that (no LLM, no keys to a model provider) ---
+from liquid.models.adapter import AdapterConfig
+
+adapter = AdapterConfig.model_validate(json.loads(Path("adapter.json").read_text()))
+liquid = Liquid(llm=None, vault=my_vault, sink=CollectorSink())
+data = await liquid.fetch(adapter, "/orders")   # deterministic, zero model calls
+```
+
+The convergence/self-heal step still runs without an LLM — it drops stale paths
+and recovers identity matches from the live response; it only escalates to the
+model if one is provided. Full runnable example:
+[`examples/20_no_llm_runtime.py`](../examples/20_no_llm_runtime.py).
 
 ## What's next?
 

@@ -9,13 +9,34 @@ import httpx
 
 from liquid.auth.classifier import AuthClassifier, EscalationInfo
 from liquid.auth.manager import AuthManager
+from liquid.discovery.a2a import A2ADiscovery
+from liquid.discovery.adb import ADBDiscovery
+from liquid.discovery.bacnet import BACnetDiscovery
 from liquid.discovery.base import DiscoveryPipeline
 from liquid.discovery.browser import BrowserDiscovery
 from liquid.discovery.diff import diff_schemas
+from liquid.discovery.duckdb import DuckDBDiscovery
+from liquid.discovery.email import EmailDiscovery
 from liquid.discovery.graphql import GraphQLDiscovery
+from liquid.discovery.grpc_reflect import GRPCDiscovery
+from liquid.discovery.manifest import ManifestDiscovery
 from liquid.discovery.mcp import MCPDiscovery
+from liquid.discovery.modbus import ModbusDiscovery
+from liquid.discovery.mongodb import MongoDBDiscovery
+from liquid.discovery.mqtt import MQTTDiscovery
+from liquid.discovery.mssql import MSSQLDiscovery
+from liquid.discovery.mysql import MySQLDiscovery
+from liquid.discovery.neo4j import Neo4jDiscovery
+from liquid.discovery.opcua import OPCUADiscovery
 from liquid.discovery.openapi import OpenAPIDiscovery
+from liquid.discovery.plugin_manifest import PluginManifestDiscovery
+from liquid.discovery.postgres import PostgresDiscovery
+from liquid.discovery.redis import RedisDiscovery
 from liquid.discovery.rest_heuristic import RESTHeuristicDiscovery
+from liquid.discovery.sqlite import SQLiteDiscovery
+from liquid.discovery.sse import SSEDiscovery
+from liquid.discovery.websocket import WSDiscovery
+from liquid.discovery.wsdl import WSDLDiscovery
 from liquid.exceptions import ActionNotVerifiedError, LiquidError, Recovery
 from liquid.mapping.learning import MappingLearner
 from liquid.mapping.proposer import MappingProposer
@@ -48,6 +69,100 @@ if TYPE_CHECKING:
     from liquid.verbosity import VerbosityLevel
 
 
+def _normalize_mappings_to_record(
+    mappings: list[FieldMapping],
+    schema: APISchema,
+) -> list[FieldMapping]:
+    """Strip an envelope prefix from mapping source paths.
+
+    Discovery's selector unwraps enveloped responses (``record_path``) before
+    mapping, so the mapper runs per-record. An LLM proposer, however, often
+    writes paths relative to the whole envelope (e.g. ``instances[].id``). Strip
+    the leading ``{record_path}[].`` / ``{record_path}.`` so the path resolves
+    against a single record.
+    """
+    record_paths = [ep.record_path for ep in schema.endpoints if ep.record_path]
+    if not record_paths:
+        return mappings
+    prefixes = tuple(p for rp in record_paths for p in (f"{rp}[].", f"{rp}."))
+    out: list[FieldMapping] = []
+    for m in mappings:
+        sp = m.source_path
+        for pref in prefixes:
+            if sp.startswith(pref):
+                sp = sp[len(pref) :]
+                break
+        out.append(m.model_copy(update={"source_path": sp}) if sp != m.source_path else m)
+    return out
+
+
+def _mapping_coverage(records: list[dict[str, Any]], mappings: list[FieldMapping]) -> float:
+    """Fraction of (record, mapped-field) cells that came back non-null.
+
+    A healthy adapter scores near 1.0; a stale one (upstream renamed/removed the
+    fields it maps from) collapses toward 0 because every extraction misses.
+    """
+    if not records or not mappings:
+        return 1.0  # nothing to judge → don't trigger repair
+    targets = [m.target_field for m in mappings]
+    cells = len(records) * len(targets)
+    if cells == 0:
+        return 1.0
+    present = sum(1 for r in records for t in targets if r.get(t) is not None)
+    return present / cells
+
+
+def _path_exists(sample: dict[str, Any], path: str) -> bool:
+    """Whether ``path`` resolves in ``sample`` (the key chain is present).
+
+    Distinguishes a *stale/hallucinated* path (missing key → KeyError) from a
+    field that is simply ``null`` in this record (present key, null value) — the
+    former is a mapping error to fix, the latter is just data.
+    """
+    from liquid.sync.mapper import _extract_path
+
+    try:
+        _extract_path(sample, path)
+    except KeyError:
+        return False
+    except Exception:
+        return True  # unusual shape — don't treat as broken
+    return True
+
+
+def _has_broken_mappings(mappings: list[FieldMapping], sample: dict[str, Any]) -> bool:
+    """True if any mapping points at a path that doesn't exist in the live record."""
+    return any(not _path_exists(sample, m.source_path) for m in mappings)
+
+
+def _identity_fallback_mappings(
+    mappings: list[FieldMapping],
+    target_model: dict[str, Any],
+    schema: APISchema,
+) -> list[FieldMapping]:
+    """Add identity mappings for target fields the LLM proposer missed.
+
+    Discovery captures a real record's field names in each endpoint's
+    ``response_schema``. When a target field shares its name with a discovered
+    field but the proposer produced no mapping for it (LLM omission, or zero
+    proposals), add a direct ``field → field`` mapping. This makes fetch robust
+    to incomplete LLM mapping without inventing paths that don't exist.
+    """
+    known_fields: set[str] = set()
+    for ep in schema.endpoints:
+        props = (ep.response_schema or {}).get("properties")
+        if isinstance(props, dict):
+            known_fields.update(props.keys())
+    if not known_fields:
+        return mappings
+    mapped_targets = {m.target_field for m in mappings}
+    out = list(mappings)
+    for field in target_model:
+        if field not in mapped_targets and field in known_fields:
+            out.append(FieldMapping(source_path=field, target_field=field, confidence=0.9))
+    return out
+
+
 class Liquid:
     """Main entry point for the Liquid library.
 
@@ -57,7 +172,7 @@ class Liquid:
 
     def __init__(
         self,
-        llm: LLMBackend,
+        llm: LLMBackend | None,
         vault: Vault,
         sink: DataSink,
         knowledge: KnowledgeStore | None = None,
@@ -72,12 +187,28 @@ class Liquid:
         normalize_output: bool = False,
         normalize_hints: dict[str, Any] | None = None,
         include_meta: bool = False,
+        on_evolution: Callable[[Any], None] | None = None,
+        on_schema_mismatch: Callable[[Any], None] | None = None,
+        validation_coverage_threshold: float = 0.9,
+        event_store: Any | None = None,
+        catalog: AdapterRegistry | None = None,
+        use_bundled_adapters: bool = True,
     ) -> None:
         self.llm = llm
         self.vault = vault
         self.sink = sink
         self.knowledge = knowledge
         self.registry = registry
+        # Read-only resolution tiers consulted by get_or_create between the user's
+        # writable registry and (last resort) discovery: bundled wheel adapters,
+        # then an optional cloud catalog. Order = priority.
+        self._read_tiers: list[AdapterRegistry] = []
+        if use_bundled_adapters:
+            from liquid.adapters import BundledAdapterRegistry
+
+            self._read_tiers.append(BundledAdapterRegistry())
+        if catalog is not None:
+            self._read_tiers.append(catalog)
         self.event_handler = event_handler
         self._http_client = http_client
         self._retry_policy = retry_policy
@@ -86,6 +217,10 @@ class Liquid:
         self.normalize_output = normalize_output
         self.normalize_hints = normalize_hints
         self.include_meta = include_meta
+        self._on_evolution = on_evolution
+        self._on_schema_mismatch = on_schema_mismatch
+        self._validation_coverage_threshold = validation_coverage_threshold
+        self.event_store = event_store
 
         self.telemetry: TelemetryCollector | None = None
         if contribute_telemetry:
@@ -104,6 +239,88 @@ class Liquid:
 
         self._action_proposer = ActionProposer(llm, knowledge)
 
+    def _dispatch_evolution_signals(self, signals: list[Any]) -> None:
+        """Fire the user-provided ``on_evolution`` callback for each signal.
+
+        Errors inside the callback are swallowed — evolution detection must
+        never take down a live fetch. Agents that want hard failure can wrap
+        their own logic inside.
+        """
+        if not signals or self._on_evolution is None:
+            return
+        for sig in signals:
+            try:
+                self._on_evolution(sig)
+            except Exception:
+                continue
+
+    async def _record_event(
+        self,
+        *,
+        kind: str,
+        adapter: str,
+        endpoint: str,
+        method: str = "GET",
+        status_code: int | None = None,
+        duration_ms: int = 0,
+        record_count: int | None = None,
+        cache_hit: bool = False,
+        evolution_count: int = 0,
+        validation_count: int = 0,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Append a :class:`~liquid.observability.FetchEvent` if an event
+        store is configured. Errors inside the store are swallowed — losing
+        an audit entry is preferable to failing the user's fetch."""
+        if self.event_store is None:
+            return
+        from liquid.observability.events import EventKind, FetchEvent
+
+        try:
+            event = FetchEvent(
+                kind=EventKind(kind),
+                adapter=adapter,
+                endpoint=endpoint,
+                method=method,
+                status_code=status_code,
+                duration_ms=duration_ms,
+                record_count=record_count,
+                cache_hit=cache_hit,
+                evolution_signal_count=evolution_count,
+                validation_signal_count=validation_count,
+                error_type=error_type,
+                error_message=error_message,
+            )
+            await self.event_store.append(event)
+        except Exception:
+            return
+
+    def _validate_response(
+        self,
+        config: AdapterConfig,
+        records: list[dict[str, Any]],
+        endpoint: str,
+    ) -> list[Any]:
+        """Run :class:`~liquid.validation.ResponseValidator` and dispatch
+        callbacks. Always returns the signal list for meta-block inclusion."""
+        if not config.mappings or not records:
+            return []
+        from liquid.validation import ResponseValidator
+
+        validator = ResponseValidator(
+            config.mappings,
+            coverage_threshold=self._validation_coverage_threshold,
+        )
+        signals = validator.validate(records, endpoint=endpoint)
+        if signals and self._on_schema_mismatch is not None:
+            for sig in signals:
+                try:
+                    self._on_schema_mismatch(sig)
+                except Exception:
+                    continue
+        return signals
+
     def _maybe_normalize(self, data: Any) -> Any:
         """Apply output normalization when the ``normalize_output`` flag is on.
 
@@ -115,16 +332,67 @@ class Liquid:
 
         return normalize_response(data, hints=self.normalize_hints)
 
-    async def discover(self, url: str) -> APISchema:
-        """Phase 1: Discover the API at the given URL."""
+    async def discover(self, url: str, credentials: dict[str, Any] | None = None) -> APISchema:
+        """Phase 1: Discover the API at the given URL.
+
+        When ``credentials`` are supplied they are turned into best-effort auth
+        headers so discovery can probe APIs that reject unauthenticated requests
+        (and that publish no OpenAPI spec). The same credentials are later stored
+        by :meth:`get_or_create` for fetch-time auth.
+
+        A bare ``host:port`` (no scheme) is normalized to a protocol URL via
+        port fingerprinting (e.g. ``db:5432`` → ``postgresql://db:5432``); if
+        nothing recognizes the target, the failure is enriched with a "looks
+        like X — install ..." hint when fingerprinting can name it.
+        """
+        from liquid.discovery.fingerprint import fingerprint_url
+
+        fp = fingerprint_url(url)
+        if fp.confidence == "port" and fp.normalized_url:
+            import logging
+
+            logging.getLogger(__name__).info(
+                "fingerprint: normalized %s → %s (%s)", url, fp.normalized_url, fp.evidence
+            )
+            url = fp.normalized_url
+
+        probe_auth = await self._build_probe_auth(credentials)
         client = self._http_client or httpx.AsyncClient()
         try:
             pipeline = DiscoveryPipeline(
                 [
+                    # Database DSNs can't be probed over HTTP — match them first so a
+                    # DB URL (`postgres://` / `mysql://` / `sqlite://` / `neo4j://` /
+                    # `duckdb://` / `mssql://` / `mongodb://` / `redis://`)
+                    # short-circuits before the wire/HTTP strategies.
+                    PostgresDiscovery(),
+                    MySQLDiscovery(),
+                    SQLiteDiscovery(),
+                    Neo4jDiscovery(),
+                    DuckDBDiscovery(),
+                    MSSQLDiscovery(),
+                    MongoDBDiscovery(),
+                    RedisDiscovery(),
+                    EmailDiscovery(),
+                    MQTTDiscovery(),
+                    ModbusDiscovery(),
+                    OPCUADiscovery(),
+                    ADBDiscovery(),
+                    BACnetDiscovery(),
+                    # User-registered SQL backends defined as data (dialect manifests).
+                    ManifestDiscovery(),
+                    GRPCDiscovery(),
+                    WSDiscovery(),
                     MCPDiscovery(),
+                    A2ADiscovery(http_client=client),
+                    PluginManifestDiscovery(http_client=client),
+                    # Content-type gated: only claims the URL if it actually streams
+                    # (text/event-stream or NDJSON); ordinary JSON falls through to REST.
+                    SSEDiscovery(http_client=client),
                     OpenAPIDiscovery(http_client=client),
                     GraphQLDiscovery(http_client=client),
-                    RESTHeuristicDiscovery(llm=self.llm, http_client=client),
+                    WSDLDiscovery(http_client=client),
+                    RESTHeuristicDiscovery(llm=self.llm, http_client=client, probe_auth=probe_auth),
                     BrowserDiscovery(llm=self.llm),
                 ]
             )
@@ -132,6 +400,44 @@ class Liquid:
         finally:
             if not self._http_client:
                 await client.aclose()
+
+    async def identify(self, url: str, *, probe: bool = True) -> Any:
+        """Identify the protocol of a target without discovering it.
+
+        Returns a :class:`~liquid.discovery.fingerprint.Fingerprint` (protocol,
+        confidence, normalized URL, whether a driver is installed, and an
+        install hint). Useful for an agent to ask "what is this, and can I
+        connect?" before committing to discovery. ``probe=False`` stays offline
+        (scheme/port only; no socket connection).
+        """
+        from liquid.discovery.fingerprint import identify as _identify
+
+        return await _identify(url, probe=probe)
+
+    async def _build_probe_auth(self, credentials: dict[str, Any] | None) -> Any:
+        """Authenticate discovery probes with the *same* scheme used for fetch.
+
+        Builds the credential-derived auth scheme against a throwaway in-memory
+        vault and returns its ``httpx.Auth``. This makes probing work uniformly
+        for every scheme — including request-signing ones (HMAC, AWS SigV4) and
+        path-embedded tokens — that a static header/param can't express.
+        """
+        if not credentials:
+            return None
+        from liquid._defaults import InMemoryVault
+        from liquid.auth.schemes import scheme_from_credentials
+
+        scheme = scheme_from_credentials("custom", credentials)
+        if scheme is None:
+            return None
+        tmp = InMemoryVault()
+        for key, value in credentials.items():
+            if key != "auth":
+                await tmp.store(f"probe/{key}", str(value))
+        try:
+            return await scheme.build_httpx_auth(tmp, "probe")
+        except Exception:
+            return None
 
     def classify_auth(self, schema: APISchema) -> EscalationInfo:
         """Phase 2: Classify auth requirements and return escalation info."""
@@ -266,17 +572,26 @@ class Liquid:
 
         target_key = json.dumps(target_model, sort_keys=True)
 
-        # Step 1: Exact match (same URL + same model) → free
-        existing = await self.registry.get(url, target_key)
-        if existing is not None:
-            return existing
-
-        # Step 2: Service match (same service, different model) → re-map only
+        # Resolution tiers, by priority: the user's writable registry, then the
+        # read-only tiers (bundled wheel adapters, then optional cloud catalog).
+        # Discovery (Step 3) runs only if no tier can satisfy the request.
         from liquid.discovery.utils import infer_service_name
 
+        tiers: list[AdapterRegistry] = [self.registry, *self._read_tiers]
         service_hint = infer_service_name(url)
-        service_matches = await self.registry.get_by_service(service_hint)
-        if service_matches:
+
+        # Step 1: Exact match (same URL + same model) in any tier → free, no LLM.
+        for tier in tiers:
+            exact = await tier.get(url, target_key)
+            if exact is not None:
+                return exact
+
+        # Step 2: Service match (same service, different model) → re-map only.
+        # First tier that knows the service wins (writable registry has priority).
+        for tier in tiers:
+            service_matches = await tier.get_by_service(service_hint)
+            if not service_matches:
+                continue
             template = service_matches[0]
             proposals = await self._mapping_proposer.propose(template.schema_, target_model)
             review = MappingReview(proposals)
@@ -299,15 +614,20 @@ class Liquid:
                     sync=SyncConfig(endpoints=[ep.path for ep in template.schema_.endpoints]),
                     actions=actions,
                 )
-                await self.registry.save(config, target_key)
+                await self.registry.save(config, target_key)  # cache into the writable tier
                 return config
             return review
 
-        # Step 3: Full discovery (expensive)
-        schema = await self.discover(url)
+        # Step 3: Full discovery (expensive). Credentials, when given, let
+        # discovery probe auth-walled APIs and are stored for fetch-time auth.
+        schema = await self.discover(url, credentials=credentials)
 
+        auth_scheme = None
         if credentials:
             auth_ref = await self.store_credentials(schema.service_name, credentials)
+            from liquid.auth.schemes import scheme_from_credentials
+
+            auth_scheme = scheme_from_credentials(schema.auth.type, credentials)
         else:
             auth_ref = f"liquid/{schema.service_name}"
 
@@ -316,11 +636,13 @@ class Liquid:
 
         if auto_approve and all(m.confidence >= confidence_threshold for m in proposals):
             review.approve_all()
+            mappings = _normalize_mappings_to_record(review.finalize(), schema)
+            mappings = _identity_fallback_mappings(mappings, target_model, schema)
             actions = (
                 await self._build_auto_actions(
                     schema,
                     action_model or target_model,
-                    review.finalize(),
+                    mappings,
                     confidence_threshold,
                 )
                 if include_actions
@@ -329,9 +651,10 @@ class Liquid:
             config = AdapterConfig(
                 schema=schema,
                 auth_ref=auth_ref,
-                mappings=review.finalize(),
+                mappings=mappings,
                 sync=SyncConfig(endpoints=[ep.path for ep in schema.endpoints]),
                 actions=actions,
+                auth_scheme=auth_scheme,
             )
             await self.registry.save(config, target_key)
             return config
@@ -347,6 +670,7 @@ class Liquid:
         max_tokens: int | None = None,
         include_meta: bool | None = None,
         verbosity: VerbosityLevel = "normal",
+        auto_repair: bool = True,
     ) -> list[dict[str, Any]] | dict[str, Any]:
         """Fetch data through an adapter — the primary way agents get data.
 
@@ -399,9 +723,12 @@ class Liquid:
 
         t0 = _time.perf_counter()
         async with managed_http_client(self._http_client) as client:
+            from liquid.sync.selector import EnvelopeSelector
+
             fetcher = Fetcher(
                 http_client=client,
                 vault=self.vault,
+                selector=EnvelopeSelector(target_ep.record_path),
                 cache=cache_store,
                 adapter_id=config.config_id,
                 cache_ttl_override=cache_ttl_override,
@@ -412,11 +739,46 @@ class Liquid:
                 endpoint=target_ep,
                 base_url=config.schema_.source_url,
                 auth_ref=config.auth_ref,
+                auth_scheme=config.auth_scheme,
+                expected_api_version=config.schema_.api_version,
             )
+            self._dispatch_evolution_signals(result.evolution_signals)
             timing_ms = int((_time.perf_counter() - t0) * 1000)
             mapper = RecordMapper(config.mappings)
             mapped = mapper.map_batch(result.records, ep_path)
             records: list[dict[str, Any]] = [r.mapped_data for r in mapped]
+
+            # Transparent self-heal / convergence: validate the mappings against
+            # the live response we just received. A source path that does not
+            # exist in the real data (a hallucinated or stale path) is dropped
+            # and recovered (identity match, then a focused LLM re-map shown the
+            # real record). Mappings thus converge to correct over real calls —
+            # the agent issues a plain fetch and never sees the repair.
+            sample = next((r for r in result.records if isinstance(r, dict) and r), None)
+            if auto_repair and sample is not None and _has_broken_mappings(config.mappings, sample):
+                new_mappings = await self._converge_mappings(ep_path, config.mappings, sample)
+                if new_mappings and new_mappings != config.mappings:
+                    remapped = RecordMapper(new_mappings).map_batch(result.records, ep_path)
+                    healed = [r.mapped_data for r in remapped]
+                    if _mapping_coverage(healed, new_mappings) >= _mapping_coverage(records, config.mappings):
+                        records = healed
+                        config.mappings = new_mappings  # fix the in-memory adapter
+                        await self._emit_self_heal_event(config, ep_path)
+
+            validation_signals = self._validate_response(config, records, ep_path)
+
+            await self._record_event(
+                kind="fetch",
+                adapter=config.schema_.service_name,
+                endpoint=ep_path,
+                method=target_ep.method,
+                status_code=(result.raw_response.status_code if result.raw_response is not None else None),
+                duration_ms=timing_ms,
+                record_count=len(records),
+                cache_hit=result.raw_response is None and cache_store is not None,
+                evolution_count=len(result.evolution_signals),
+                validation_count=len(validation_signals),
+            )
             # ``full`` explicitly bypasses normalization; ``normal`` keeps
             # current behaviour (opt-in flag).
             if self.normalize_output and verbosity != "full":
@@ -445,6 +807,11 @@ class Liquid:
             if effective_meta:
                 from liquid.meta import build_meta, wrap_with_meta
 
+                extra_meta: dict[str, Any] = {}
+                if result.evolution_signals:
+                    extra_meta["evolution"] = [s.model_dump(mode="json") for s in result.evolution_signals]
+                if validation_signals:
+                    extra_meta["validation"] = [s.model_dump(mode="json") for s in validation_signals]
                 meta = build_meta(
                     source="live",
                     adapter=config.schema_.service_name,
@@ -452,6 +819,7 @@ class Liquid:
                     truncated=truncated,
                     truncated_at=truncated_at,
                     returned_items=len(payload) if isinstance(payload, list) else None,
+                    extra=extra_meta or None,
                 )
                 payload = wrap_with_meta(payload, meta)
 
@@ -478,6 +846,286 @@ class Liquid:
                 payload = apply_verbosity(payload, "debug", debug_info=debug_info)
 
             return payload
+
+    async def write(
+        self,
+        config: AdapterConfig,
+        endpoint: str | None = None,
+        *,
+        op: str,
+        values: dict[str, Any] | None = None,
+        where: dict[str, Any] | None = None,
+        allow_write: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Write to a database endpoint: INSERT / UPDATE / DELETE.
+
+        The reverse of :meth:`fetch` for database adapters. ``op`` is
+        ``"insert"`` | ``"update"`` | ``"delete"``; ``values`` are the row fields
+        (insert/update) and ``where`` selects rows (update/delete, required —
+        there are no blanket updates/deletes). Columns are validated against the
+        endpoint's introspected schema and every value is parameterized.
+
+        Writes are **off by default**: pass ``allow_write=True`` to permit the
+        mutation (a deliberate, reversible-decision gate, since this changes data
+        in the target store). Only database drivers support writes; calling this
+        on a read-only wire protocol raises.
+
+        Returns ``{"success", "op", "endpoint", "affected_rows"}``.
+        """
+        if not allow_write:
+            raise LiquidError(
+                "Writes are disabled by default. Pass allow_write=True to permit this mutation.",
+                recovery=Recovery(
+                    hint="This will modify data in the target store — set allow_write=True to proceed.",
+                    retry_safe=False,
+                ),
+            )
+        if op not in ("insert", "update", "delete"):
+            raise ValueError(f"op must be insert/update/delete, got {op!r}")
+
+        from liquid.discovery.utils import managed_http_client
+        from liquid.transport import get_driver, supports_write
+
+        ep_path = endpoint or config.sync.endpoints[0]
+        target_ep = next((ep for ep in config.schema_.endpoints if ep.path == ep_path), None)
+        if target_ep is None:
+            msg = f"Endpoint {ep_path} not found in adapter schema"
+            raise ValueError(msg)
+
+        if not supports_write(get_driver(target_ep.protocol)):
+            raise LiquidError(
+                f"The {target_ep.protocol!r} driver is read-only — writes aren't supported for this endpoint.",
+                recovery=Recovery(hint="Writes are currently supported for SQL database endpoints.", retry_safe=False),
+            )
+
+        await self._ensure_rate_limit_seeded(config, ep_path)
+        async with managed_http_client(self._http_client) as client:
+            fetcher = Fetcher(
+                http_client=client,
+                vault=self.vault,
+                adapter_id=config.config_id,
+                rate_limiter=self.rate_limiter,
+                telemetry=self.telemetry,
+            )
+            wire = await fetcher.write(
+                endpoint=target_ep,
+                base_url=config.schema_.source_url,
+                auth_ref=config.auth_ref,
+                op=op,
+                values=values,
+                where=where,
+                auth_scheme=config.auth_scheme,
+                idempotency_key=idempotency_key,
+            )
+        affected = wire.records[0].get("affected_rows") if wire.records else None
+        await self._record_event(
+            kind="fetch",
+            adapter=config.schema_.service_name,
+            endpoint=ep_path,
+            method=op.upper(),
+            status_code=wire.status_code,
+            record_count=affected,
+        )
+        return {"success": True, "op": op, "endpoint": ep_path, "affected_rows": affected}
+
+    async def sense(
+        self,
+        config: AdapterConfig,
+        endpoint: str | None = None,
+        *,
+        cursor: str | None = None,
+        params: dict[str, Any] | None = None,
+        poll_interval: float = 2.0,
+        max_events: int | None = None,
+        max_seconds: float | None = None,
+    ) -> Any:
+        """Perceive a live stream of events from an endpoint — the agent's senses.
+
+        The afferent counterpart of :meth:`write` (the agent's hands) and the
+        continuous counterpart of :meth:`fetch` (a one-shot pull). Yields
+        :class:`~liquid.transport.SenseEvent`s as the world produces them — a new
+        DB row (delta-poll), a published message (Redis pub/sub), etc. — each with
+        a ``modality`` (``"data"``/``"message"``/… — open for future senses) and a
+        ``cursor`` to resume.
+
+        Only sense-capable drivers support this (raises otherwise). Returns an
+        async iterator; consume with ``async for``. ``max_events`` / ``max_seconds``
+        bound the stream so it can't block forever.
+
+        ```python
+        async for event in await liquid.sense(adapter, "/orders", max_events=10):
+            print(event.modality, event.payload)
+        ```
+        """
+        from liquid.discovery.utils import managed_http_client
+        from liquid.transport import get_driver, supports_sense
+
+        ep_path = endpoint or config.sync.endpoints[0]
+        target_ep = next((ep for ep in config.schema_.endpoints if ep.path == ep_path), None)
+        if target_ep is None:
+            msg = f"Endpoint {ep_path} not found in adapter schema"
+            raise ValueError(msg)
+        if not supports_sense(get_driver(target_ep.protocol)):
+            raise LiquidError(
+                f"The {target_ep.protocol!r} interface can't be sensed — no live event stream.",
+                recovery=Recovery(
+                    hint="sense() works on event/stream endpoints (SQL, Redis, WebSocket, SSE/NDJSON, MCP).",
+                    retry_safe=False,
+                ),
+            )
+
+        async def _iter() -> Any:
+            async with managed_http_client(self._http_client) as client:
+                fetcher = Fetcher(
+                    http_client=client,
+                    vault=self.vault,
+                    adapter_id=config.config_id,
+                    rate_limiter=self.rate_limiter,
+                    telemetry=self.telemetry,
+                )
+                stream = await fetcher.sense(
+                    endpoint=target_ep,
+                    base_url=config.schema_.source_url,
+                    auth_ref=config.auth_ref,
+                    cursor=cursor,
+                    extra_params=params,
+                    poll_interval=poll_interval,
+                    max_events=max_events,
+                    max_seconds=max_seconds,
+                    auth_scheme=config.auth_scheme,
+                )
+                async for event in stream:
+                    yield event
+
+        return _iter()
+
+    async def sense_webhook(
+        self,
+        *,
+        port: int,
+        host: str = "127.0.0.1",
+        path: str = "/webhook",
+        verifier: Any | None = None,
+        idempotency_store: Any | None = None,
+        max_events: int | None = None,
+        max_seconds: float | None = None,
+    ) -> Any:
+        """Perceive inbound webhooks as a sense — the afferent organ, pointed inward.
+
+        Most senses connect *out*; a webhook is the inverse — the world POSTs *to*
+        the agent. This hosts a small inbound HTTP endpoint, verifies each delivery
+        with ``verifier`` (a :class:`~liquid.webhooks.WebhookVerifier`; strongly
+        recommended) and optionally de-duplicates via ``idempotency_store``, then
+        yields each verified delivery as a ``modality="message"``
+        :class:`~liquid.transport.SenseEvent` whose ``payload`` is the webhook's
+        JSON and whose ``cursor`` is the event id. Bounded by ``max_events`` /
+        ``max_seconds``; the server is torn down when the iterator finishes.
+
+        ```python
+        from liquid.webhooks import StripeWebhookVerifier, InMemoryIdempotencyStore
+        events = await liquid.sense_webhook(
+            port=8088, path="/stripe",
+            verifier=StripeWebhookVerifier(secret="whsec_..."),
+            idempotency_store=InMemoryIdempotencyStore(),
+        )
+        async for event in events:
+            print(event.payload["type"])
+        ```
+        """
+        from liquid.transport import SenseEvent
+        from liquid.webhooks.listener import WebhookListener
+
+        listener = WebhookListener(
+            host=host,
+            port=port,
+            path=path,
+            verifier=verifier,
+            idempotency_store=idempotency_store,
+        )
+
+        async def _iter() -> Any:
+            async for event in listener.events(max_events=max_events, max_seconds=max_seconds):
+                yield SenseEvent(
+                    source=path,
+                    modality="message",
+                    payload=event.payload,
+                    cursor=event.event_id,
+                )
+
+        return _iter()
+
+    async def stream(
+        self,
+        config: AdapterConfig,
+        endpoint: str | None = None,
+        *,
+        protocol: str = "auto",
+        extra_params: dict[str, Any] | None = None,
+    ) -> Any:
+        """Stream records from an endpoint that returns NDJSON or SSE.
+
+        Returns an async iterator that yields dict records (NDJSON) or
+        :class:`SSEEvent` instances (SSE). ``protocol="auto"`` detects from
+        the response ``Content-Type``. ``AdapterConfig.auth_scheme`` is
+        applied to the request; rate limiting is honoured.
+
+        The iterator holds an open HTTP stream — consume promptly or wrap
+        in ``async with`` via ``aclose()``.
+        """
+        from liquid.discovery.utils import managed_http_client
+        from liquid.streaming import parse_ndjson, parse_sse
+
+        ep_path = endpoint or config.sync.endpoints[0]
+        target_ep = next((ep for ep in config.schema_.endpoints if ep.path == ep_path), None)
+        if target_ep is None:
+            msg = f"Endpoint {ep_path} not found in adapter schema"
+            raise ValueError(msg)
+
+        await self._ensure_rate_limit_seeded(config, ep_path)
+
+        async def _iter() -> Any:
+            async with managed_http_client(self._http_client) as client:
+                headers: dict[str, str] = {}
+                auth: httpx.Auth | None = None
+                if config.auth_scheme is not None:
+                    auth = await config.auth_scheme.build_httpx_auth(self.vault, config.auth_ref)
+                else:
+                    auth_value = await self.vault.get(config.auth_ref)
+                    headers["Authorization"] = f"Bearer {auth_value}"
+
+                url = f"{config.schema_.source_url.rstrip('/')}{ep_path}"
+                method = target_ep.method
+
+                rate_key = f"{config.config_id}:{ep_path}"
+                if self.rate_limiter is not None:
+                    await self.rate_limiter.acquire(rate_key)
+
+                async with client.stream(method, url, params=extra_params, headers=headers, auth=auth) as response:
+                    if not response.is_success:
+                        body = await response.aread()
+                        raise LiquidError(f"stream failed ({response.status_code}): {body[:200]!r}")
+
+                    resolved_protocol = protocol
+                    if resolved_protocol == "auto":
+                        ctype = response.headers.get("content-type", "").lower()
+                        if "text/event-stream" in ctype:
+                            resolved_protocol = "sse"
+                        elif "application/x-ndjson" in ctype or "application/jsonlines" in ctype:
+                            resolved_protocol = "ndjson"
+                        else:
+                            resolved_protocol = "ndjson"  # sensible default
+
+                    if resolved_protocol == "sse":
+                        async for ev in parse_sse(response.aiter_bytes()):
+                            yield ev
+                    elif resolved_protocol == "ndjson":
+                        async for obj in parse_ndjson(response.aiter_bytes()):
+                            yield obj
+                    else:
+                        raise ValueError(f"unsupported protocol: {resolved_protocol}")
+
+        return _iter()
 
     async def fetch_with_meta(
         self,
@@ -1121,6 +1769,85 @@ class Liquid:
             return updated
 
         return review
+
+    async def _converge_mappings(
+        self,
+        ep_path: str,
+        mappings: list[FieldMapping],
+        sample: dict[str, Any],
+    ) -> list[FieldMapping] | None:
+        """Reconcile mappings with a live record — the convergence loop.
+
+        1. Keep mappings whose source path *exists* in the real record.
+        2. For the now-unmapped target fields, add an identity mapping when the
+           field name is a top-level key in the record (recovers hallucinated
+           paths like SpaceX's ``/v2.project_name`` → ``name``).
+        3. For fields still unmapped (renamed or nested, e.g. ``name.common``),
+           ask the LLM once, **showing it the actual record**, and keep only the
+           proposals whose path resolves.
+
+        Returns the reconciled mappings, or ``None`` to leave the adapter as-is.
+        """
+        targets = [m.target_field for m in mappings]
+        good = [m for m in mappings if _path_exists(sample, m.source_path)]
+        mapped = {m.target_field for m in good}
+        missing = [t for t in targets if t not in mapped]
+
+        for field in list(missing):
+            if field in sample and sample[field] is not None:
+                good.append(FieldMapping(source_path=field, target_field=field, confidence=0.9))
+                missing.remove(field)
+
+        if missing and self.llm is not None:
+            try:
+                proposed = await self._propose_for_fields(ep_path, missing, sample)
+            except Exception:
+                proposed = []
+            for m in proposed:
+                if m.target_field in missing and _path_exists(sample, m.source_path):
+                    good.append(m)
+                    missing.remove(m.target_field)
+
+        return good or None
+
+    async def _propose_for_fields(
+        self,
+        ep_path: str,
+        fields: list[str],
+        sample: dict[str, Any],
+    ) -> list[FieldMapping]:
+        """Focused re-map: ask the LLM for source paths for specific target
+        fields, given a *real* record so it can resolve renamed/nested paths."""
+        import json as _json
+
+        from liquid.models.llm import Message
+
+        messages = [
+            Message(
+                role="system",
+                content=(
+                    "Map each requested target field to a dot-notation source_path that exists "
+                    "in the given JSON record. Use nested paths like 'name.common' and 'a.b.c'. "
+                    "Respond ONLY with a JSON array of {source_path, target_field}. Omit a field "
+                    "if no matching source exists."
+                ),
+            ),
+            Message(
+                role="user",
+                content=(f"Record:\n{_json.dumps(sample)[:1500]}\n\nTarget fields needing a source_path: {fields}"),
+            ),
+        ]
+        resp = await self.llm.chat(messages)
+        return self._mapping_proposer._parse_mappings(resp.content or "[]")
+
+    async def _emit_self_heal_event(self, config: AdapterConfig, ep_path: str) -> None:
+        import logging
+
+        logging.getLogger(__name__).info(
+            "self-heal: re-mapped %s %s after detecting stale field mappings",
+            config.schema_.service_name,
+            ep_path,
+        )
 
     async def _emit_repair_event(self, adapter_id: str, diff: SchemaDiff) -> None:
         if self.event_handler:

@@ -1,0 +1,8 @@
+{
+  "push": false,
+  "protected_branches": [
+    "main",
+    "master"
+  ],
+  "extra_deny": []
+}
