@@ -11,6 +11,7 @@ from liquid.models.schema import (
     PaginationType,
     Parameter,
     ParameterLocation,
+    PIIMaskConfig,
     RateLimits,
 )
 from liquid.models.sync import SyncError, SyncErrorType, SyncResult
@@ -48,6 +49,7 @@ __all__ = [
     "MappedRecord",
     "Message",
     "OAuthConfig",
+    "PIIMaskConfig",
     "PaginationType",
     "Parameter",
     "ParameterLocation",

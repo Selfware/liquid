@@ -58,6 +58,23 @@ class RateLimits(BaseModel):
     """Minimum gap between the starts of two consecutive requests, in seconds."""
 
 
+class PIIMaskConfig(BaseModel):
+    """Opt-in masking of personal data in fetched records (see :mod:`liquid.runtime.pii`).
+
+    ``kinds`` picks the built-in detectors: ``email``, ``phone`` and ``rut``
+    (Chilean RUT/RUN, check-digit validated — this also masks company RUTs).
+    ``fields`` limits masking to those top-level record keys (``None`` = every
+    string value). ``extra_patterns`` adds named regexes. ``placeholder`` may use
+    ``{kind}``.
+    """
+
+    enabled: bool = True
+    kinds: list[Literal["email", "phone", "rut"]] = Field(default_factory=lambda: ["email", "phone", "rut"])
+    fields: list[str] | None = None
+    placeholder: str = "[{kind}]"
+    extra_patterns: dict[str, str] = Field(default_factory=dict)
+
+
 class BodyErrorRule(BaseModel):
     """Declarative detector for business errors encoded in a response body.
 
@@ -183,6 +200,8 @@ class APISchema(BaseModel):
     rate_limits: RateLimits | None = None
     error_rule: BodyErrorRule | None = None
     """Body-level error detector applied to every endpoint (see :class:`BodyErrorRule`)."""
+    pii: PIIMaskConfig | None = None
+    """Opt-in PII masking of every fetched record, applied before mapping and caching."""
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     api_version: str | None = None
     """Provider-reported API version at discovery time. When set, every
