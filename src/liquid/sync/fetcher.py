@@ -8,16 +8,19 @@ import httpx
 from liquid.cache.key import compute_cache_key
 from liquid.cache.ttl import parse_cache_control
 from liquid.exceptions import (
+    APIBusinessError,
     AuthError,
     EndpointGoneError,
     RateLimitError,
     Recovery,
+    RetryableAPIBusinessError,
     ServiceDownError,
     SyncRuntimeError,
     ToolCall,
     VaultError,
 )
-from liquid.models.schema import Endpoint  # noqa: TC001
+from liquid.models.schema import BodyErrorRule, Endpoint  # noqa: TC001
+from liquid.runtime.redact import redact_text
 from liquid.sync.pagination import NoPagination, PaginationStrategy
 from liquid.sync.selector import RecordSelector
 from liquid.transport import FetchContext, get_driver
@@ -25,6 +28,7 @@ from liquid.transport import FetchContext, get_driver
 if TYPE_CHECKING:
     from liquid.auth.schemes import AuthScheme
     from liquid.protocols import CacheStore, Vault
+    from liquid.sync.pacing import RequestPacer
     from liquid.sync.rate_limiter import RateLimiter
     from liquid.telemetry import TelemetryCollector
 
@@ -59,6 +63,8 @@ class Fetcher:
         rate_limiter: RateLimiter | None = None,
         respect_rate_limit: bool = True,
         telemetry: TelemetryCollector | None = None,
+        pacer: RequestPacer | None = None,
+        error_rule: BodyErrorRule | None = None,
     ) -> None:
         self.http_client = http_client
         self.vault = vault
@@ -71,6 +77,11 @@ class Fetcher:
         self.rate_limiter = rate_limiter
         self.respect_rate_limit = respect_rate_limit
         self.telemetry = telemetry
+        # Shared concurrency cap + minimum interval for this adapter (see
+        # liquid.sync.pacing). Independent of the header-driven rate limiter.
+        self.pacer = pacer
+        # Adapter-wide body-level error detector; an endpoint's own rule wins.
+        self.error_rule = error_rule
 
     async def fetch(
         self,
@@ -149,10 +160,17 @@ class Fetcher:
             auth=auth,
             auth_scheme=auth_scheme,
             http_client=self.http_client,
+            pacer=self.pacer,
         )
 
         start_time = time.perf_counter()
-        wire = await driver.fetch(ctx)
+        if self._paced(driver):
+            assert self.pacer is not None
+            async with self.pacer.slot():
+                start_time = time.perf_counter()
+                wire = await driver.fetch(ctx)
+        else:
+            wire = await driver.fetch(ctx)
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
         if self.rate_limiter is not None:
@@ -165,6 +183,13 @@ class Fetcher:
                 headers=wire.headers,
                 response_time_ms=elapsed_ms,
             )
+
+        # A declared body-level error (``{"Codigo": 203, ...}`` on a 200, or a
+        # coded 5xx) wins over the generic status mapping: the caller gets the
+        # API's own code and message.
+        rule = endpoint.error_rule or self.error_rule
+        if rule is not None:
+            _check_body_error(rule, wire)
 
         # Map an error status to a recovery exception. HTTP-shaped protocols keep
         # the exact prior semantics by checking the raw httpx.Response; other
@@ -258,7 +283,12 @@ class Fetcher:
         )
 
         start_time = time.perf_counter()
-        wire = await driver.write(ctx)
+        if self.pacer is not None and self.pacer.active:
+            async with self.pacer.slot():
+                start_time = time.perf_counter()
+                wire = await driver.write(ctx)
+        else:
+            wire = await driver.write(ctx)
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
         if self.telemetry is not None:
@@ -328,6 +358,7 @@ class Fetcher:
             auth=auth,
             auth_scheme=auth_scheme,
             http_client=self.http_client,
+            pacer=self.pacer,
         )
 
         async def _iter() -> Any:
@@ -335,6 +366,81 @@ class Fetcher:
                 yield event
 
         return _iter()
+
+    def _paced(self, driver: object) -> bool:
+        """Whether the Fetcher should hold a pacer slot around this driver call."""
+        if self.pacer is None or not self.pacer.active:
+            return False
+        # Multi-request drivers (HTML grid + detail pages) pace each request
+        # themselves; holding a slot here too would deadlock max_concurrency=1.
+        return not getattr(driver, "paces_requests", False)
+
+
+def _resolve_path(data: Any, path: str) -> Any:
+    cur = data
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return _MISSING
+    return cur
+
+
+_MISSING = object()
+
+
+def _body_json(wire: Any) -> Any:
+    raw = wire.raw
+    if isinstance(raw, httpx.Response):
+        try:
+            return raw.json()
+        except Exception:
+            return _MISSING
+    return _MISSING
+
+
+def _check_body_error(rule: BodyErrorRule, wire: Any) -> None:
+    """Raise :class:`APIBusinessError` when ``rule`` matches the response body."""
+    body = _body_json(wire)
+    if body is _MISSING or not isinstance(body, (dict, list)):
+        return
+    code = _resolve_path(body, rule.code_path)
+    if code is _MISSING or code is None:
+        return
+    code_s = str(code)
+    if rule.error_codes is not None:
+        if code_s not in {str(c) for c in rule.error_codes}:
+            return
+    elif code_s in {str(c) for c in rule.success_codes}:
+        return
+
+    message: str | None = None
+    if rule.message_path:
+        raw_msg = _resolve_path(body, rule.message_path)
+        if raw_msg is not _MISSING and raw_msg is not None:
+            message = redact_text(raw_msg)[:500]
+
+    retryable = code_s in {str(c) for c in rule.retry_codes}
+    cls = RetryableAPIBusinessError if retryable else APIBusinessError
+    text = f"API error {code_s} (HTTP {wire.status_code})" + (f": {message}" if message else "")
+    raise cls(
+        text,
+        code=code,
+        api_message=message,
+        http_status=wire.status_code,
+        recovery=Recovery(
+            hint=(
+                "Transient API error reported in the response body — retry with backoff."
+                if retryable
+                else "The API rejected the request (error code in the response body) — check the parameters."
+            ),
+            retry_safe=retryable,
+            retry_after_seconds=5.0 if retryable else None,
+        ),
+        details={"status": wire.status_code, "code": code, "message": message},
+    )
 
 
 def _resolve_ttl(override_ttl: int | None, headers: dict[str, str]) -> int:
@@ -351,7 +457,7 @@ def _check_response(response: httpx.Response) -> None:
     """Map an HTTP response to a recovery exception (preserves raise_for_status)."""
     if response.is_success:
         return
-    _check_status(response.status_code, response.text[:500], dict(response.headers), raw=response)
+    _check_status(response.status_code, redact_text(response.text[:500]), dict(response.headers), raw=response)
 
 
 def _check_status(
@@ -370,6 +476,7 @@ def _check_status(
     if status < 400:
         return
 
+    text = redact_text(text)
     details = {"status": status, "body": text}
 
     if status == 401:
@@ -435,7 +542,11 @@ def _check_status(
     # Unhandled 4xx. For HTTP preserve httpx's HTTPStatusError; for other
     # protocols there's no raw response — surface a generic service error.
     if raw is not None:
-        raw.raise_for_status()
+        try:
+            raw.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            # httpx quotes the full URL — mask query-string secrets before it escapes.
+            raise httpx.HTTPStatusError(redact_text(str(e)), request=e.request, response=e.response) from None
     raise ServiceDownError(
         f"Request failed ({status}): {text}",
         recovery=Recovery(hint=f"Upstream returned {status}.", retry_safe=False),
