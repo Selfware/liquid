@@ -4,6 +4,43 @@ All notable changes to Liquid will be documented in this file.
 
 ## [Unreleased]
 
+## [0.69.0] - 2026-12-24
+
+### Added — HTTP layer and HTML-driver safety gates (stage 1)
+Lessons from the first production integration of an external government API
+(Mercado Público / ChileCompra): products can now use Liquid directly, without
+their own pacing queues, body-error parsing or client patching on top.
+
+- **Pacing without rate-limit headers.** `RateLimits.max_concurrency` (`1` = strictly
+  sequential) and `RateLimits.min_interval_seconds` (minimum gap between request starts)
+  are enforced up front by a new `RequestPacer`, shared per adapter across `fetch`,
+  `sync`, `write` and `sense` calls — whether or not the API sends `X-RateLimit-*`.
+- **Business errors in the body.** `BodyErrorRule` (on `APISchema.error_rule`, overridable
+  per `Endpoint.error_rule`) reads a code (and message) from the JSON body —
+  `200 {"Codigo": 203, "Mensaje": …}` or `500 {"Codigo": 10500, …}` — and raises
+  `APIBusinessError` with `code`, `api_message` and `http_status` instead of returning an
+  empty success. Codes in `retry_codes` raise `RetryableAPIBusinessError` (also a
+  `ServiceDownError`, so the default retry policy retries it).
+- **Per-call query params.** `Liquid.fetch(..., params={...})` (and `fetch_with_meta`)
+  passes dynamic query parameters; they are part of the cache key.
+- **Network hook points.** `Liquid(transport=…)` (any `httpx.AsyncBaseTransport`),
+  `Liquid(proxy=…)` and `Liquid(before_request=…)` (sync or async hook called with every
+  outgoing request — raise to enforce a budget) for the clients Liquid creates itself.
+- **Secret masking.** Query-string credentials (`ApiKeyAuth(query_param=…)` registers its
+  parameter; common names like `api_key`/`token` are built in) are masked as `***` in
+  httpx/Liquid log lines, `HTTPStatusError` and network-error messages, error bodies and
+  the `debug` verbosity payload.
+- **HTML driver: CAPTCHA and login gate.** reCAPTCHA, hCaptcha, Cloudflare Turnstile /
+  challenge pages, captcha forms (also when served with 403/429/503) and redirects to a
+  sign-in page stop the fetch (and `sense`) at once with `BotChallengeError` — never
+  solved, bypassed or retried; remaining detail pages are not requested.
+- **HTML driver: politeness.** robots.txt `Crawl-delay` (fractional values too) now paces
+  every request to the origin on one-off `fetch`, not only in `sense`, and across calls.
+  The detail fan-out honours `transport_meta["max_concurrency"]` /
+  `["min_interval_seconds"]` and the adapter pacer instead of a fixed 8. The User-Agent is
+  configurable (`transport_meta["user_agent"]`, a `User-Agent` header, or
+  `LIQUID_USER_AGENT`); robots.txt rules are matched against that agent's token.
+
 ## [0.68.0] - 2026-11-20
 
 ### Added — form, multipart and raw-binary request bodies (file uploads)

@@ -51,6 +51,35 @@ class RateLimits(BaseModel):
     requests_per_day: float | None = None
     burst: int | None = None
     retry_after_header: str | None = None
+    max_concurrency: int | None = Field(default=None, ge=1)
+    """Most requests to this API allowed in flight at once (``1`` = strictly
+    sequential). Enforced up front, with or without ``X-RateLimit-*`` headers."""
+    min_interval_seconds: float | None = Field(default=None, ge=0)
+    """Minimum gap between the starts of two consecutive requests, in seconds."""
+
+
+class BodyErrorRule(BaseModel):
+    """Declarative detector for business errors encoded in a response body.
+
+    Some APIs report failures inside the JSON body, sometimes with HTTP 200
+    (``{"Codigo": 203, "Mensaje": "..."}``) and sometimes with a 5xx
+    (``{"Codigo": 10500, "Mensaje": "..."}``). When the rule matches, the fetch
+    raises :class:`~liquid.exceptions.APIBusinessError` with the code and
+    message instead of returning an empty/garbage success.
+
+    Matching: ``code_path`` (a dot-path) must resolve in the JSON body. Then, if
+    ``error_codes`` is set, the code must be one of them; otherwise any code not
+    in ``success_codes`` is an error. Codes compare as strings, so ``203`` and
+    ``"203"`` are the same. ``retry_codes`` marks transient codes (raised as
+    :class:`~liquid.exceptions.RetryableAPIBusinessError`, retried by the default
+    retry policy).
+    """
+
+    code_path: str
+    message_path: str | None = None
+    error_codes: list[str | int] | None = None
+    success_codes: list[str | int] = Field(default_factory=list)
+    retry_codes: list[str | int] = Field(default_factory=list)
 
 
 class EndpointKind(StrEnum):
@@ -88,6 +117,8 @@ class Endpoint(BaseModel):
     """Protocol-specific data the transport driver needs that doesn't fit the
     generic fields — e.g. a GraphQL operation/selection-set, a SOAP action and
     namespace, a gRPC service/method. Empty for plain REST."""
+    error_rule: BodyErrorRule | None = None
+    """Body-level error detector for this endpoint; overrides ``APISchema.error_rule``."""
 
     def preferred_body_encoding(self) -> BodyEncoding | None:
         """The body encoding this endpoint expects (JSON wins when offered), or ``None`` if undeclared."""
@@ -150,6 +181,8 @@ class APISchema(BaseModel):
     endpoints: list[Endpoint] = Field(default_factory=list)
     auth: AuthRequirement
     rate_limits: RateLimits | None = None
+    error_rule: BodyErrorRule | None = None
+    """Body-level error detector applied to every endpoint (see :class:`BodyErrorRule`)."""
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     api_version: str | None = None
     """Provider-reported API version at discovery time. When set, every

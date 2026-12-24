@@ -17,7 +17,7 @@ import datetime as _dt
 import hashlib
 import hmac
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -128,6 +128,14 @@ class ApiKeyAuth(_BaseScheme):
     query_param: str | None = None
     key_field: str = "api_key"
     prefix: str = ""
+
+    def model_post_init(self, __context: Any) -> None:
+        # A key carried in the query string ends up in every URL: make sure the
+        # redaction layer masks this parameter in logs and exception messages.
+        if self.query_param:
+            from liquid.runtime.redact import register_secret_param
+
+            register_secret_param(self.query_param)
 
     async def build_httpx_auth(self, vault: Vault, vault_key: str) -> httpx.Auth:
         key = await vault.get(f"{vault_key}/{self.key_field}")

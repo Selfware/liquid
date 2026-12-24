@@ -14,6 +14,24 @@ is modality-agnostic — news feed, product catalogue, job board all flow throug
 the same code. The only HTML-specific logic in Liquid lives here and in the
 matching discovery strategy.
 
+Politeness and safety gates (all on by default):
+
+- **robots.txt** — disallowed pages are not fetched; a ``Crawl-delay`` paces
+  every request to that origin, on one-off ``fetch`` as well as in ``sense``
+  (sequential, at least that many seconds apart, across calls);
+- **pacing** — the adapter's :class:`~liquid.sync.pacing.RequestPacer`
+  (``RateLimits.max_concurrency`` / ``min_interval_seconds``) and
+  ``transport_meta["max_concurrency"]`` / ``["min_interval_seconds"]`` cap the
+  grid + detail fan-out (``max_concurrency=1`` = strictly sequential);
+- **CAPTCHA / login gate** — a reCAPTCHA / hCaptcha / Turnstile / captcha-form
+  page or a redirect to a sign-in page stops the fetch immediately with
+  :class:`~liquid.exceptions.BotChallengeError`. Challenges are never solved,
+  bypassed or retried;
+- **honest User-Agent** — ``LiquidBot/<version>`` by default, configurable via
+  ``transport_meta["user_agent"]``, a ``User-Agent`` header, or the
+  ``LIQUID_USER_AGENT`` env var. robots.txt rules are matched against the
+  configured agent's product token.
+
 Requires the ``scrape`` extra (``pip install 'liquid-api[scrape]'``); BeautifulSoup
 is imported lazily inside the parse path so the core stays dependency-free.
 """
@@ -22,9 +40,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
+import httpx
+
+from liquid.exceptions import BotChallengeError
+from liquid.runtime.challenge import detect_challenge
+from liquid.runtime.redact import redact_text
 from liquid.runtime.robots import RobotsGate, default_user_agent, respect_robots
+from liquid.runtime.ssrf import SSRFError
+from liquid.sync.pacing import RequestPacer
 from liquid.transport._html import (
     GridSchema,
     enumerate_rows,
@@ -37,14 +65,13 @@ from liquid.transport.base import DriverResponse, FetchContext, SenseEvent
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    import httpx
-
     from liquid.transport.base import SenseContext
 
 logger = logging.getLogger(__name__)
 
-# Cap concurrent detail-page fetches per grid so a 50-row feed doesn't open 50
-# sockets at once against one host.
+# Default cap on concurrent detail-page fetches per grid so a 50-row feed doesn't
+# open 50 sockets at once against one host. ``transport_meta["max_concurrency"]``
+# (or the adapter's pacer) lowers it — ``1`` fetches detail pages one by one.
 _DETAIL_CONCURRENCY = 8
 
 # Floor for the sense poll interval. Scraping a live site every couple of seconds
@@ -61,13 +88,127 @@ _SEEN_CAP = 10_000
 _UA = default_user_agent()
 
 
+def resolve_user_agent(meta: dict | None, headers: dict[str, str] | None = None) -> str:
+    """The User-Agent for a scrape: ``transport_meta`` > request header > env > default."""
+    configured = (meta or {}).get("user_agent")
+    if configured:
+        return str(configured)
+    for k, v in (headers or {}).items():
+        if k.lower() == "user-agent" and v:
+            return v
+    env = os.environ.get("LIQUID_USER_AGENT", "").strip()
+    return env or _UA
+
+
+def _origin(url: str) -> str:
+    split = urlsplit(url)
+    return f"{split.scheme}://{split.netloc}"
+
+
+class _Session:
+    """One fetch/sense run: shared client, UA, pacers and the challenge gate."""
+
+    def __init__(
+        self,
+        driver: HTMLScrapeDriver,
+        client: httpx.AsyncClient,
+        meta: dict,
+        headers: dict[str, str] | None,
+        *,
+        adapter_pacer: RequestPacer | None,
+        respect: bool,
+    ) -> None:
+        self.driver = driver
+        self.client = client
+        self.user_agent = resolve_user_agent(meta, headers)
+        self.headers = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
+        self.gate: RobotsGate | None = driver.gate_for(self.user_agent) if respect else None
+        self.login_patterns = list(meta.get("login_url_patterns") or [])
+        self._pacers: list[RequestPacer] = [p for p in (adapter_pacer, driver.meta_pacer(meta)) if p and p.active]
+        conc = meta.get("max_concurrency") or (adapter_pacer.max_concurrency if adapter_pacer else None)
+        self.detail_concurrency = max(1, min(int(conc), _DETAIL_CONCURRENCY)) if conc else _DETAIL_CONCURRENCY
+
+    async def allowed(self, url: str) -> bool:
+        return self.gate is None or await self.gate.allowed(self.client, url)
+
+    async def crawl_delay(self, url: str) -> float | None:
+        if self.gate is None:
+            return None
+        return await self.gate.crawl_delay(self.client, url)
+
+    async def get(self, url: str, params: dict | None) -> tuple[str | None, int, str | None]:
+        """GET a page through every applicable pacer, then run the challenge gate.
+
+        Raises :class:`BotChallengeError` on a CAPTCHA / login-wall page.
+        """
+        pacers = list(self._pacers)
+        delay = await self.crawl_delay(url)
+        if delay:
+            pacers.append(self.driver.origin_pacer(_origin(url), delay))
+        async with AsyncExitStack() as stack:
+            for pacer in pacers:  # always the same order → no lock-order deadlock
+                await stack.enter_async_context(pacer.slot())
+            text, status, err, final_url, body = await _get(self.client, url, params, self.headers, self.user_agent)
+        challenge = detect_challenge(body, requested_url=url, final_url=final_url, login_patterns=self.login_patterns)
+        if challenge is not None:
+            safe_url = redact_text(challenge.url)
+            logger.warning("html_scrape stopped: %s at %s (%s)", challenge.kind, safe_url, challenge.evidence)
+            raise BotChallengeError(
+                f"Stopped at a {challenge.kind} page on {safe_url} ({challenge.evidence}). "
+                "Liquid does not solve or bypass CAPTCHAs or sign-in walls.",
+                kind=challenge.kind,
+                url=safe_url,
+                details={"status": status},
+            )
+        return text, status, err
+
+
 class HTMLScrapeDriver:
     scheme = "html_scrape"
+    # Several requests per fetch (grid + detail pages): the driver takes a pacer
+    # slot per request itself instead of the Fetcher holding one for the call.
+    paces_requests = True
 
     def __init__(self) -> None:
-        # One robots cache per driver instance (the driver is registered once),
-        # so robots.txt is fetched at most hourly per origin across all calls.
+        # One robots cache per user-agent (the driver is registered once), so
+        # robots.txt is fetched at most hourly per origin across all calls.
         self._robots = RobotsGate(_UA)
+        self._gates: dict[str, RobotsGate] = {_UA: self._robots}
+        # Crawl-delay pacers per origin and transport_meta pacers, shared across
+        # calls so separate one-off fetches are spaced out too.
+        self._origin_pacers: dict[str, RequestPacer] = {}
+        self._meta_pacers: dict[tuple[int | None, float], RequestPacer] = {}
+
+    def gate_for(self, user_agent: str) -> RobotsGate:
+        gate = self._gates.get(user_agent)
+        if gate is None:
+            gate = self._gates[user_agent] = RobotsGate(user_agent)
+        return gate
+
+    def origin_pacer(self, origin: str, delay: float) -> RequestPacer:
+        pacer = self._origin_pacers.get(origin)
+        if pacer is None or pacer.min_interval_seconds != delay:
+            pacer = self._origin_pacers[origin] = RequestPacer(max_concurrency=1, min_interval_seconds=delay)
+        return pacer
+
+    def meta_pacer(self, meta: dict) -> RequestPacer | None:
+        conc = meta.get("max_concurrency")
+        interval = float(meta.get("min_interval_seconds") or 0.0)
+        if not conc and interval <= 0:
+            return None
+        key = (int(conc) if conc else None, interval)
+        pacer = self._meta_pacers.get(key)
+        if pacer is None:
+            pacer = self._meta_pacers[key] = RequestPacer(max_concurrency=key[0], min_interval_seconds=interval)
+        return pacer
+
+    def reset(self) -> None:
+        """Drop cached robots.txt files and pacer state (tests, long-lived processes)."""
+        for gate in self._gates.values():
+            gate._cache.clear()
+            gate._delays.clear()
+        self._origin_pacers.clear()
+        self._meta_pacers.clear()
 
     async def fetch(self, ctx: FetchContext) -> DriverResponse:
         assert ctx.http_client is not None, "html_scrape driver requires an http_client"
@@ -80,8 +221,9 @@ class HTMLScrapeDriver:
 
         meta = ctx.endpoint.transport_meta or {}
         respect = respect_robots(meta)
+        session = _Session(self, ctx.http_client, meta, ctx.headers, adapter_pacer=ctx.pacer, respect=respect)
         grid_url = f"{ctx.base_url.rstrip('/')}{ctx.endpoint.path}"
-        if respect and not await self._robots.allowed(ctx.http_client, grid_url):
+        if not await session.allowed(grid_url):
             return DriverResponse(
                 status_code=403,
                 error_body=(
@@ -90,7 +232,7 @@ class HTMLScrapeDriver:
                 ),
             )
 
-        page_text, status, err = await _get(ctx.http_client, grid_url, ctx.params, ctx.headers)
+        page_text, status, err = await session.get(grid_url, ctx.params)
         if page_text is None:
             return DriverResponse(status_code=status, error_body=err)
 
@@ -110,9 +252,7 @@ class HTMLScrapeDriver:
                 ),
             )
 
-        records = await _extract_records(
-            ctx.http_client, schema, rows, grid_url, ctx.headers, gate=self._robots if respect else None
-        )
+        records = await _extract_records(session, schema, rows, grid_url)
 
         # If every record came back empty, the per-field selectors (not the row
         # selector) have drifted — same stale-schema escalation.
@@ -139,6 +279,7 @@ class HTMLScrapeDriver:
         current page. Each event is ``modality="data"``; its cursor is the
         record key. The loop owns polling, bounds (``max_events`` /
         ``max_seconds``) and politeness (interval floored to keep scraping civil).
+        A CAPTCHA or login wall ends the stream with :class:`BotChallengeError`.
         """
         assert ctx.http_client is not None, "html_scrape driver requires an http_client"
         schema = normalize_schema(ctx.endpoint.transport_meta or {})
@@ -147,8 +288,9 @@ class HTMLScrapeDriver:
 
         meta = ctx.endpoint.transport_meta or {}
         respect = respect_robots(meta)
+        session = _Session(self, ctx.http_client, meta, None, adapter_pacer=ctx.pacer, respect=respect)
         grid_url = f"{ctx.base_url.rstrip('/')}{ctx.endpoint.path}"
-        if respect and not await self._robots.allowed(ctx.http_client, grid_url):
+        if not await session.allowed(grid_url):
             logger.info("html_scrape sense declined: %s is disallowed by robots.txt", grid_url)
             return
 
@@ -157,7 +299,7 @@ class HTMLScrapeDriver:
         # A robots Crawl-delay raises the floor further: an unattended poll loop is
         # exactly the recurring traffic that directive is meant to pace.
         floor = float(meta.get("min_poll_interval", _MIN_SENSE_INTERVAL))
-        if respect and (delay := await self._robots.crawl_delay(ctx.http_client, grid_url)) is not None:
+        if (delay := await session.crawl_delay(grid_url)) is not None:
             floor = max(floor, delay)
         interval = max(ctx.poll_interval, floor)
         seen: set[str] = set()
@@ -167,7 +309,7 @@ class HTMLScrapeDriver:
         deadline = (loop.time() + ctx.max_seconds) if ctx.max_seconds is not None else None
 
         while True:
-            text, _status, _err = await _get(ctx.http_client, grid_url, ctx.params, None)
+            text, _status, _err = await session.get(grid_url, ctx.params)
             if text is not None:
                 rows = enumerate_rows(parse_html(text), schema, grid_url)
                 # Newest-first feeds list the latest record at the top; reverse
@@ -184,9 +326,7 @@ class HTMLScrapeDriver:
 
                 if not baseline and fresh:
                     new_rows = [row for _key, row in reversed(fresh)]
-                    records = await _extract_records(
-                        ctx.http_client, schema, new_rows, grid_url, {}, gate=self._robots if respect else None
-                    )
+                    records = await _extract_records(session, schema, new_rows, grid_url)
                     for (key, _row), record in zip(reversed(fresh), records, strict=False):
                         yield SenseEvent(source=ctx.endpoint.path, payload=record, cursor=key)
                         emitted += 1
@@ -207,29 +347,37 @@ def _content_key(row: object, schema: GridSchema) -> str:
 
 
 async def _extract_records(
-    client: httpx.AsyncClient,
+    session: _Session,
     schema: GridSchema,
     rows: list,
     grid_url: str,
-    headers: dict[str, str],
-    *,
-    gate: RobotsGate | None = None,
 ) -> list[dict]:
-    """Build one dict per row, fetching detail pages concurrently when needed.
+    """Build one dict per row, fetching detail pages (bounded concurrency) when needed.
 
-    When ``gate`` is set, a detail page disallowed by robots.txt is skipped (the
-    record keeps its row-scope fields) rather than failing the whole grid.
+    A detail page disallowed by robots.txt is skipped (the record keeps its
+    row-scope fields) rather than failing the whole grid. A detail page that is a
+    CAPTCHA / login wall stops everything: no further detail requests are made and
+    :class:`BotChallengeError` is raised.
     """
     detail_pages: dict[int, object] = {}
     if schema.has_detail_fields:
-        sem = asyncio.Semaphore(_DETAIL_CONCURRENCY)
+        sem = asyncio.Semaphore(session.detail_concurrency)
+        challenges: list[BotChallengeError] = []
 
         async def load(idx: int, url: str) -> None:
-            if gate is not None and not await gate.allowed(client, url):
+            if challenges:
+                return
+            if not await session.allowed(url):
                 logger.debug("skipping detail page disallowed by robots.txt: %s", url)
                 return
             async with sem:
-                text, _status, _err = await _get(client, url, None, headers)
+                if challenges:  # another page hit a challenge while we waited
+                    return
+                try:
+                    text, _status, _err = await session.get(url, None)
+                except BotChallengeError as e:
+                    challenges.append(e)
+                    return
             if text is not None:
                 detail_pages[idx] = parse_html(text)
 
@@ -237,6 +385,8 @@ async def _extract_records(
             *(load(i, r.url) for i, r in enumerate(rows) if r.url),
             return_exceptions=True,
         )
+        if challenges:
+            raise challenges[0]
 
     treat_as_row = not schema.detail
     records: list[dict] = []
@@ -263,18 +413,28 @@ async def _get(
     url: str,
     params: dict | None,
     headers: dict[str, str] | None,
-) -> tuple[str | None, int, str | None]:
-    """GET a page through the shared client. Returns (text, status, error)."""
-    req_headers = {"User-Agent": _UA, "Accept-Language": "en,es,pt;q=0.8"}
+    user_agent: str = _UA,
+) -> tuple[str | None, int, str | None, str | None, str]:
+    """GET a page through the shared client.
+
+    Returns ``(text, status, error, final_url, body)``: ``text`` only on success,
+    ``body`` always (the full response text, also on an error status, so the
+    challenge gate sees a CAPTCHA served with a 403/429/503).
+    """
+    req_headers = {"Accept-Language": "en,es,pt;q=0.8"}
     if headers:
         req_headers.update(headers)
+    req_headers["User-Agent"] = user_agent
     try:
         resp = await client.request("GET", url, params=params or None, headers=req_headers, follow_redirects=True)
-    except Exception as e:  # network/SSRF — map like a 503
-        return None, 503, f"{type(e).__name__}: {e}"[:500]
+    except (httpx.HTTPError, httpx.InvalidURL, SSRFError, OSError) as e:  # network/SSRF — map like a 503
+        # Anything else (e.g. a budget hook refusing the request) propagates.
+        return None, 503, redact_text(f"{type(e).__name__}: {e}")[:500], None, ""
+    final_url = str(resp.url)
+    body = resp.text
     if not resp.is_success:
-        return None, resp.status_code, resp.text[:500]
-    return resp.text, resp.status_code, None
+        return None, resp.status_code, redact_text(body[:500]), final_url, body
+    return body, resp.status_code, None, final_url, body
 
 
 def _non_empty(record: dict) -> bool:

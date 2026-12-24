@@ -198,7 +198,33 @@ class Liquid:
         use_bundled_adapters: bool = True,
         max_body_bytes: int | None = None,
         file_roots: Sequence[str | os.PathLike[str]] | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        proxy: str | None = None,
+        before_request: Callable[[httpx.Request], Any] | None = None,
     ) -> None:
+        # Network hook points for the clients Liquid creates itself (mutually
+        # exclusive with ``http_client``, which the caller configures):
+        # ``transport`` — your own httpx.AsyncBaseTransport; ``proxy`` — an
+        # outbound proxy URL; ``before_request`` — sync or async callable invoked
+        # with every outgoing httpx.Request just before it is sent (a budget /
+        # quota hook: raise to abort; the exception propagates unchanged).
+        # Query-string secrets are masked in logs and exception messages either way.
+        if http_client is not None and (transport is not None or proxy is not None or before_request is not None):
+            msg = "Pass either http_client or transport/proxy/before_request, not both — configure your own client."
+            raise ValueError(msg)
+        from liquid.runtime.redact import install_log_redaction
+
+        install_log_redaction()
+        self._client_kwargs: dict[str, Any] = {}
+        if transport is not None:
+            # Liquid opens and closes a client per call; the caller's transport
+            # outlives those clients, so they must not close it (the caller does).
+            self._client_kwargs["transport"] = _SharedTransport(transport)
+        if proxy is not None:
+            self._client_kwargs["proxy"] = proxy
+        if before_request is not None:
+            self._client_kwargs["event_hooks"] = {"request": [_async_hook(before_request)]}
+        self._pacers: dict[str, Any] = {}
         # Caps for non-JSON write bodies (uploads): total size (default 25 MiB) and, when
         # ``file_roots`` is given, the only directories a file *path* may be read from.
         # ``None`` roots = unrestricted (trusted in-process caller); the MCP server always sets roots.
@@ -247,6 +273,29 @@ class Liquid:
         from liquid.action.proposer import ActionProposer
 
         self._action_proposer = ActionProposer(llm, knowledge)
+
+    def _new_http_client(self) -> httpx.AsyncClient:
+        """A fresh client with the configured transport / proxy / request hook."""
+        return httpx.AsyncClient(**self._client_kwargs)
+
+    def _pacer_for(self, config: AdapterConfig) -> Any:
+        """The adapter's shared :class:`~liquid.sync.pacing.RequestPacer`, or ``None``.
+
+        One pacer per adapter, reused across calls, so ``max_concurrency`` and
+        ``min_interval_seconds`` hold across separate ``fetch`` calls too.
+        """
+        from liquid.sync.pacing import RequestPacer
+
+        limits = config.schema_.rate_limits
+        if limits is None or (limits.max_concurrency is None and not limits.min_interval_seconds):
+            self._pacers.pop(config.config_id, None)
+            return None
+        wanted = (limits.max_concurrency, float(limits.min_interval_seconds or 0.0))
+        pacer = self._pacers.get(config.config_id)
+        if pacer is None or (pacer.max_concurrency, pacer.min_interval_seconds) != wanted:
+            pacer = RequestPacer(max_concurrency=wanted[0], min_interval_seconds=wanted[1])
+            self._pacers[config.config_id] = pacer
+        return pacer
 
     def _dispatch_evolution_signals(self, signals: list[Any]) -> None:
         """Fire the user-provided ``on_evolution`` callback for each signal.
@@ -366,7 +415,7 @@ class Liquid:
             url = fp.normalized_url
 
         probe_auth = await self._build_probe_auth(credentials)
-        client = self._http_client or httpx.AsyncClient()
+        client = self._http_client or self._new_http_client()
         try:
             pipeline = DiscoveryPipeline(
                 [
@@ -531,7 +580,7 @@ class Liquid:
         _ = max_tokens  # accepted for API symmetry; see docstring
         for ep in config.sync.endpoints:
             await self._ensure_rate_limit_seeded(config, ep)
-        client = self._http_client or httpx.AsyncClient()
+        client = self._http_client or self._new_http_client()
         try:
             fetcher = Fetcher(
                 http_client=client,
@@ -539,6 +588,8 @@ class Liquid:
                 adapter_id=config.config_id,
                 rate_limiter=self.rate_limiter,
                 telemetry=self.telemetry,
+                pacer=self._pacer_for(config),
+                error_rule=config.schema_.error_rule,
             )
             mapper = RecordMapper(config.mappings)
             engine = SyncEngine(
@@ -680,11 +731,16 @@ class Liquid:
         include_meta: bool | None = None,
         verbosity: VerbosityLevel = "normal",
         auto_repair: bool = True,
+        params: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]] | dict[str, Any]:
         """Fetch data through an adapter — the primary way agents get data.
 
         If endpoint is None, fetches from the first endpoint in sync config.
         Returns mapped records as plain dicts.
+
+        ``params`` are per-call query parameters (``{"fecha": "24122026",
+        "estado": "activas"}``), merged over pagination params and folded into
+        the cache key, so calls with different params never share a cache entry.
 
         Cache behavior:
         - cache=False: bypass cache for this call
@@ -710,6 +766,7 @@ class Liquid:
 
         from liquid.cache.ttl import parse_ttl
         from liquid.discovery.utils import managed_http_client
+        from liquid.runtime.redact import redact_url
 
         ep_path = endpoint or config.sync.endpoints[0]
         target_ep = next((ep for ep in config.schema_.endpoints if ep.path == ep_path), None)
@@ -731,7 +788,7 @@ class Liquid:
             cache_ttl_override[ep_path] = parse_ttl(cache)
 
         t0 = _time.perf_counter()
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             from liquid.sync.selector import EnvelopeSelector
 
             fetcher = Fetcher(
@@ -743,11 +800,14 @@ class Liquid:
                 cache_ttl_override=cache_ttl_override,
                 rate_limiter=self.rate_limiter,
                 telemetry=self.telemetry,
+                pacer=self._pacer_for(config),
+                error_rule=config.schema_.error_rule,
             )
             result = await fetcher.fetch(
                 endpoint=target_ep,
                 base_url=config.schema_.source_url,
                 auth_ref=config.auth_ref,
+                extra_params=params,
                 auth_scheme=config.auth_scheme,
                 expected_api_version=config.schema_.api_version,
             )
@@ -842,7 +902,7 @@ class Liquid:
                 if raw_response is not None:
                     response_headers = dict(raw_response.headers) if getattr(raw_response, "headers", None) else {}
                     request_obj = getattr(raw_response, "request", None)
-                    request_url = str(request_obj.url) if request_obj is not None else None
+                    request_url = redact_url(request_obj.url) if request_obj is not None else None
                 else:
                     from_cache = cache_store is not None
                 debug_info: dict[str, Any] = {
@@ -909,13 +969,15 @@ class Liquid:
             )
 
         await self._ensure_rate_limit_seeded(config, ep_path)
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             fetcher = Fetcher(
                 http_client=client,
                 vault=self.vault,
                 adapter_id=config.config_id,
                 rate_limiter=self.rate_limiter,
                 telemetry=self.telemetry,
+                pacer=self._pacer_for(config),
+                error_rule=config.schema_.error_rule,
             )
             wire = await fetcher.write(
                 endpoint=target_ep,
@@ -985,13 +1047,14 @@ class Liquid:
             )
 
         async def _iter() -> Any:
-            async with managed_http_client(self._http_client) as client:
+            async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
                 fetcher = Fetcher(
                     http_client=client,
                     vault=self.vault,
                     adapter_id=config.config_id,
                     rate_limiter=self.rate_limiter,
                     telemetry=self.telemetry,
+                    pacer=self._pacer_for(config),
                 )
                 stream = await fetcher.sense(
                     endpoint=target_ep,
@@ -1094,7 +1157,7 @@ class Liquid:
         await self._ensure_rate_limit_seeded(config, ep_path)
 
         async def _iter() -> Any:
-            async with managed_http_client(self._http_client) as client:
+            async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
                 headers: dict[str, str] = {}
                 auth: httpx.Auth | None = None
                 if config.auth_scheme is not None:
@@ -1148,6 +1211,7 @@ class Liquid:
         summary: bool = False,
         max_tokens: int | None = None,
         cache: int | str | bool | None = None,
+        params: dict[str, Any] | None = None,
     ) -> FetchResponse:
         """Fetch with agent-friendly metadata and context-window controls.
 
@@ -1170,7 +1234,7 @@ class Liquid:
             select_fields,
         )
 
-        records = await self.fetch(config, endpoint, cache=cache, include_meta=False)
+        records = await self.fetch(config, endpoint, cache=cache, include_meta=False, params=params)
         total = len(records)
 
         if summary:
@@ -2027,7 +2091,7 @@ class Liquid:
         from liquid.discovery.utils import managed_http_client
         from liquid.sync.retry import WRITE_RETRY_DEFAULTS
 
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             executor = ActionExecutor(
                 http_client=client,
                 vault=self.vault,
@@ -2230,7 +2294,7 @@ class Liquid:
 
         error_policy = BatchErrorPolicy(on_error)
 
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             executor = ActionExecutor(
                 http_client=client,
                 vault=self.vault,
@@ -2455,3 +2519,28 @@ def _repair_actions(
             repaired.append(action)
 
     return repaired
+
+
+def _async_hook(fn: Callable[[httpx.Request], Any]) -> Callable[[httpx.Request], Any]:
+    """Adapt a sync-or-async ``before_request`` callable to an httpx async event hook."""
+    import inspect
+
+    async def hook(request: httpx.Request) -> None:
+        result = fn(request)
+        if inspect.isawaitable(result):
+            await result
+
+    return hook
+
+
+class _SharedTransport(httpx.AsyncBaseTransport):
+    """Delegates to a caller-owned transport without closing it on client close."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:  # the caller owns the inner transport's lifecycle
+        return None

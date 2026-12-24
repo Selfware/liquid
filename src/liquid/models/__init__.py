@@ -4,6 +4,7 @@ from liquid.models.llm import DeliveryResult, LLMResponse, MappedRecord, Message
 from liquid.models.schema import (
     APISchema,
     AuthRequirement,
+    BodyErrorRule,
     Endpoint,
     EndpointKind,
     OAuthConfig,
@@ -38,6 +39,7 @@ __all__ = [
     "AuthRequirement",
     "BatchErrorPolicy",
     "BatchResult",
+    "BodyErrorRule",
     "DeliveryResult",
     "Endpoint",
     "EndpointKind",

@@ -38,9 +38,11 @@ from liquid.estimate import FetchEstimate, estimate_fetch
 from liquid.evolution import EvolutionKind, EvolutionSignal, extract_signals
 from liquid.exceptions import (
     ActionNotVerifiedError,
+    APIBusinessError,
     AuthError,
     AuthSetupError,
     BodyTooLargeError,
+    BotChallengeError,
     DiscoveryError,
     EndpointGoneError,
     FieldNotFoundError,
@@ -50,6 +52,7 @@ from liquid.exceptions import (
     RateLimitError,
     Recovery,
     RequestBodyError,
+    RetryableAPIBusinessError,
     ServiceDownError,
     SyncRuntimeError,
     ToolCall,
@@ -76,6 +79,7 @@ from liquid.models import (
     AuthRequirement,
     BatchErrorPolicy,
     BatchResult,
+    BodyErrorRule,
     DeliveryResult,
     Endpoint,
     EndpointKind,
@@ -127,6 +131,7 @@ from liquid.query.nl import NLCompilationCache, NLCompileError
 from liquid.sense_loop import merge_senses, react
 from liquid.streaming import SSEEvent, parse_ndjson, parse_sse
 from liquid.sync.known_limits import infer_limits, lookup_known_limits
+from liquid.sync.pacing import RequestPacer
 from liquid.sync.quota import QuotaInfo
 from liquid.sync.rate_limiter import RateLimiter
 from liquid.tools import adapter_to_tools
@@ -152,6 +157,7 @@ from liquid.webhooks import (
 __all__ = [
     "CANONICAL_INTENTS",
     "DEFAULT_MAX_BODY_BYTES",
+    "APIBusinessError",
     "APISchema",
     "ActionConfig",
     "ActionError",
@@ -174,8 +180,10 @@ __all__ = [
     "BatchResult",
     "BearerAuth",
     "BodyEncoding",
+    "BodyErrorRule",
     "BodyLimits",
     "BodyTooLargeError",
+    "BotChallengeError",
     "BundledAdapterRegistry",
     "CacheStore",
     "CallableBackend",
@@ -243,7 +251,9 @@ __all__ = [
     "Recovery",
     "RequestBody",
     "RequestBodyError",
+    "RequestPacer",
     "ResponseValidator",
+    "RetryableAPIBusinessError",
     "SSEEvent",
     "SchemaMismatchSignal",
     "SearchNLResult",

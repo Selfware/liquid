@@ -35,7 +35,7 @@ def _clear_robots_cache():
     # each test's mock robots.txt is honoured fresh (no cross-test pollution).
     from liquid.transport import get_driver
 
-    get_driver("html_scrape")._robots._cache.clear()
+    get_driver("html_scrape").reset()
     yield
 
 
