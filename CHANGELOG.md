@@ -4,6 +4,29 @@ All notable changes to Liquid will be documented in this file.
 
 ## [Unreleased]
 
+## [0.70.0] - 2026-12-24
+
+### Added — single-page HTML parsing and opt-in PII masking (stage 2)
+- **Single-document HTML mode.** `html_scrape` endpoints with `transport_meta["mode"] = "page"`
+  (or a `"page": {...}` block) read one open document — a notice, a resolution, a profile —
+  without a site-specific parser: `title`, label → value `fields` (`<dl>`, two-cell table rows,
+  `<strong>Label:</strong> value`, `span.label`), data `tables` (rows keyed by header),
+  `sections` split by `h1`–`h6` (each with its own text and fields) and the readable `text`.
+  Options: `root_selector`, `drop_selectors`, `field_labels` (case/accent-insensitive picks
+  promoted to top-level keys) and `records` = `page` | `sections` | `tables`. The parser is
+  also public as `liquid.parse_page` / `PageSchema`. The robots, pacing and CAPTCHA/login
+  gates from 0.69.0 apply unchanged.
+- **Opt-in PII masking.** Built-in masker for e-mails, phone numbers and Chilean RUT/RUN
+  (check-digit validated; amounts, dates and codes are left alone): `APISchema.pii`
+  (`PIIMaskConfig` — `kinds`, `fields`, `placeholder`, `extra_patterns`) for any protocol,
+  `transport_meta["pii"]` for the HTML driver (grid, page and `sense`), and a pluggable
+  `Liquid(record_sanitizer=fn)` hook. Masking runs on raw records before mapping and caching.
+  Off by default — existing adapters are unchanged. Also `liquid.mask_pii` / `make_pii_masker`.
+
+### Changed
+- `develop` now includes the `main`-only commit 4846cae (#38: per-change human approvals and
+  the ElevenLabs knowledge preset), so `develop → main` can be released cleanly.
+
 ## [0.69.0] - 2026-12-24
 
 ### Added — HTTP layer and HTML-driver safety gates (stage 1)

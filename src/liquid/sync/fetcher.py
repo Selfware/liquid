@@ -26,6 +26,8 @@ from liquid.sync.selector import RecordSelector
 from liquid.transport import FetchContext, get_driver
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from liquid.auth.schemes import AuthScheme
     from liquid.protocols import CacheStore, Vault
     from liquid.sync.pacing import RequestPacer
@@ -65,6 +67,7 @@ class Fetcher:
         telemetry: TelemetryCollector | None = None,
         pacer: RequestPacer | None = None,
         error_rule: BodyErrorRule | None = None,
+        sanitizer: Callable[[list[dict[str, Any]], Endpoint], list[dict[str, Any]]] | None = None,
     ) -> None:
         self.http_client = http_client
         self.vault = vault
@@ -82,6 +85,9 @@ class Fetcher:
         self.pacer = pacer
         # Adapter-wide body-level error detector; an endpoint's own rule wins.
         self.error_rule = error_rule
+        # Optional record sanitizer (PII masking, …): runs on the raw records
+        # before they are cached or returned.
+        self.sanitizer = sanitizer
 
     async def fetch(
         self,
@@ -208,6 +214,8 @@ class Fetcher:
         )
 
         records = wire.records
+        if self.sanitizer is not None and records:
+            records = self.sanitizer(records, endpoint)
         next_cursor = wire.next_cursor
 
         result = FetchResult(

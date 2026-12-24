@@ -201,6 +201,7 @@ class Liquid:
         transport: httpx.AsyncBaseTransport | None = None,
         proxy: str | None = None,
         before_request: Callable[[httpx.Request], Any] | None = None,
+        record_sanitizer: Callable[[list[dict[str, Any]], Endpoint], list[dict[str, Any]]] | None = None,
     ) -> None:
         # Network hook points for the clients Liquid creates itself (mutually
         # exclusive with ``http_client``, which the caller configures):
@@ -225,6 +226,9 @@ class Liquid:
         if before_request is not None:
             self._client_kwargs["event_hooks"] = {"request": [_async_hook(before_request)]}
         self._pacers: dict[str, Any] = {}
+        # Optional hook over raw fetched records (PII masking, redaction, …),
+        # applied after the adapter's own ``schema.pii`` masking, before mapping/caching.
+        self.record_sanitizer = record_sanitizer
         # Caps for non-JSON write bodies (uploads): total size (default 25 MiB) and, when
         # ``file_roots`` is given, the only directories a file *path* may be read from.
         # ``None`` roots = unrestricted (trusted in-process caller); the MCP server always sets roots.
@@ -296,6 +300,24 @@ class Liquid:
             pacer = RequestPacer(max_concurrency=wanted[0], min_interval_seconds=wanted[1])
             self._pacers[config.config_id] = pacer
         return pacer
+
+    def _sanitizer_for(self, config: AdapterConfig) -> Any:
+        """Compose the adapter's PII masking (``schema.pii``) and ``record_sanitizer``."""
+        from liquid.runtime.pii import masker_from_config
+
+        masker = masker_from_config(config.schema_.pii)
+        custom = self.record_sanitizer
+        if masker is None and custom is None:
+            return None
+
+        def sanitize(records: list[dict[str, Any]], endpoint: Endpoint) -> list[dict[str, Any]]:
+            if masker is not None:
+                records = masker(records)
+            if custom is not None:
+                records = custom(records, endpoint)
+            return records
+
+        return sanitize
 
     def _dispatch_evolution_signals(self, signals: list[Any]) -> None:
         """Fire the user-provided ``on_evolution`` callback for each signal.
@@ -590,6 +612,7 @@ class Liquid:
                 telemetry=self.telemetry,
                 pacer=self._pacer_for(config),
                 error_rule=config.schema_.error_rule,
+                sanitizer=self._sanitizer_for(config),
             )
             mapper = RecordMapper(config.mappings)
             engine = SyncEngine(
@@ -802,6 +825,7 @@ class Liquid:
                 telemetry=self.telemetry,
                 pacer=self._pacer_for(config),
                 error_rule=config.schema_.error_rule,
+                sanitizer=self._sanitizer_for(config),
             )
             result = await fetcher.fetch(
                 endpoint=target_ep,
@@ -978,6 +1002,7 @@ class Liquid:
                 telemetry=self.telemetry,
                 pacer=self._pacer_for(config),
                 error_rule=config.schema_.error_rule,
+                sanitizer=self._sanitizer_for(config),
             )
             wire = await fetcher.write(
                 endpoint=target_ep,

@@ -14,6 +14,18 @@ is modality-agnostic — news feed, product catalogue, job board all flow throug
 the same code. The only HTML-specific logic in Liquid lives here and in the
 matching discovery strategy.
 
+Two modes:
+
+- **grid** (default) — a list/detail page described by a :class:`GridSchema`;
+- **page** — ``transport_meta["mode"] = "page"`` (or a ``"page": {...}`` block):
+  one open document (a notice, a resolution, a profile) parsed without a
+  site-specific schema into ``{title, fields, tables, sections, text}`` by
+  :mod:`liquid.transport._page`. ``records`` = ``"page"`` (one record),
+  ``"sections"`` or ``"tables"`` (one record per table row).
+
+``transport_meta["pii"]`` (``true`` or ``{"kinds": [...], "fields": [...]}``)
+masks e-mails, phones and RUTs in the records (see :mod:`liquid.runtime.pii`).
+
 Politeness and safety gates (all on by default):
 
 - **robots.txt** — disallowed pages are not fetched; a ``Crawl-delay`` paces
@@ -49,6 +61,7 @@ import httpx
 
 from liquid.exceptions import BotChallengeError
 from liquid.runtime.challenge import detect_challenge
+from liquid.runtime.pii import masker_from_config
 from liquid.runtime.redact import redact_text
 from liquid.runtime.robots import RobotsGate, default_user_agent, respect_robots
 from liquid.runtime.ssrf import SSRFError
@@ -60,6 +73,7 @@ from liquid.transport._html import (
     normalize_schema,
     parse_html,
 )
+from liquid.transport._page import PageSchema, page_records, parse_page
 from liquid.transport.base import DriverResponse, FetchContext, SenseEvent
 
 if TYPE_CHECKING:
@@ -86,6 +100,11 @@ _SEEN_CAP = 10_000
 # Honest, identifiable bot UA — never a spoofed browser. Respecting robots.txt is
 # meaningless if you lie about who you are to dodge the rules aimed at you.
 _UA = default_user_agent()
+
+
+def is_page_mode(meta: dict) -> bool:
+    """``transport_meta`` asks for single-document parsing (``mode="page"`` or a ``page`` block)."""
+    return meta.get("mode") == "page" or isinstance(meta.get("page"), dict)
 
 
 def resolve_user_agent(meta: dict | None, headers: dict[str, str] | None = None) -> str:
@@ -212,14 +231,16 @@ class HTMLScrapeDriver:
 
     async def fetch(self, ctx: FetchContext) -> DriverResponse:
         assert ctx.http_client is not None, "html_scrape driver requires an http_client"
-        schema = normalize_schema(ctx.endpoint.transport_meta or {})
+        meta = ctx.endpoint.transport_meta or {}
+        if is_page_mode(meta):
+            return await self._fetch_page(ctx, meta)
+        schema = normalize_schema(meta)
         if not schema.link_selector and not schema.row_selector:
             return DriverResponse(
                 status_code=400,
                 error_body="html_scrape schema has neither row_selector nor link_selector",
             )
 
-        meta = ctx.endpoint.transport_meta or {}
         respect = respect_robots(meta)
         session = _Session(self, ctx.http_client, meta, ctx.headers, adapter_pacer=ctx.pacer, respect=respect)
         grid_url = f"{ctx.base_url.rstrip('/')}{ctx.endpoint.path}"
@@ -264,6 +285,30 @@ class HTMLScrapeDriver:
                 ),
             )
 
+        if (masker := masker_from_config(meta.get("pii"))) is not None:
+            records = masker(records)
+        return DriverResponse(status_code=200, records=records, next_cursor=None)
+
+    async def _fetch_page(self, ctx: FetchContext, meta: dict) -> DriverResponse:
+        """Single-document mode: one page → structured record(s), no grid schema needed."""
+        respect = respect_robots(meta)
+        session = _Session(self, ctx.http_client, meta, ctx.headers, adapter_pacer=ctx.pacer, respect=respect)
+        url = f"{ctx.base_url.rstrip('/')}{ctx.endpoint.path}"
+        if not await session.allowed(url):
+            return DriverResponse(
+                status_code=403,
+                error_body=(
+                    f"blocked by robots.txt: {url} — set LIQUID_RESPECT_ROBOTS=false "
+                    "or transport_meta['respect_robots']=false to override if you have permission"
+                ),
+            )
+        text, status, err = await session.get(url, ctx.params)
+        if text is None:
+            return DriverResponse(status_code=status, error_body=err)
+        page_schema = PageSchema.from_meta(meta)
+        records = page_records(parse_page(text, page_schema, url=redact_text(url)), page_schema)
+        if (masker := masker_from_config(meta.get("pii"))) is not None:
+            records = masker(records)
         return DriverResponse(status_code=200, records=records, next_cursor=None)
 
     async def sense(self, ctx: SenseContext) -> AsyncIterator[SenseEvent]:
@@ -302,6 +347,7 @@ class HTMLScrapeDriver:
         if (delay := await session.crawl_delay(grid_url)) is not None:
             floor = max(floor, delay)
         interval = max(ctx.poll_interval, floor)
+        masker = masker_from_config(meta.get("pii"))
         seen: set[str] = set()
         baseline = True
         emitted = 0
@@ -327,6 +373,8 @@ class HTMLScrapeDriver:
                 if not baseline and fresh:
                     new_rows = [row for _key, row in reversed(fresh)]
                     records = await _extract_records(session, schema, new_rows, grid_url)
+                    if masker is not None:
+                        records = masker(records)
                     for (key, _row), record in zip(reversed(fresh), records, strict=False):
                         yield SenseEvent(source=ctx.endpoint.path, payload=record, cursor=key)
                         emitted += 1
