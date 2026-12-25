@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from liquid.auth.schemes import AuthScheme
     from liquid.models.schema import Endpoint
     from liquid.protocols import Vault
+    from liquid.sync.pacing import RequestPacer
     from liquid.sync.pagination import PaginationStrategy
     from liquid.sync.selector import RecordSelector
 
@@ -63,6 +64,12 @@ class FetchContext:
     so most drivers only build a request and parse the response. ``vault`` /
     ``auth_ref`` / ``auth_scheme`` are exposed for protocols whose auth doesn't
     ride an :class:`httpx.Auth` (e.g. gRPC call metadata).
+
+    ``pacer`` is the adapter's shared :class:`~liquid.sync.pacing.RequestPacer`
+    (concurrency cap + minimum interval), when one is configured. The Fetcher
+    holds a pacer slot around the whole driver call, except for drivers that set
+    ``paces_requests = True`` because they issue several requests per call (the
+    HTML driver): those take one slot per request themselves.
     """
 
     endpoint: Endpoint
@@ -77,6 +84,7 @@ class FetchContext:
     auth: httpx.Auth | None = None
     auth_scheme: AuthScheme | None = None
     http_client: httpx.AsyncClient | None = None
+    pacer: RequestPacer | None = None
 
 
 @dataclass(slots=True)
@@ -144,6 +152,7 @@ class SenseContext:
     auth: httpx.Auth | None = None
     auth_scheme: AuthScheme | None = None
     http_client: httpx.AsyncClient | None = None
+    pacer: RequestPacer | None = None
 
 
 @runtime_checkable

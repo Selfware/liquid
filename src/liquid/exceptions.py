@@ -143,6 +143,72 @@ class ServiceDownError(SyncRuntimeError):
     pass
 
 
+class APIBusinessError(SyncRuntimeError):
+    """The API answered with a business-level error encoded in the response body.
+
+    Raised when an adapter's :class:`~liquid.models.schema.BodyErrorRule` matches
+    the body — including on HTTP 2xx, where the transport call itself
+    "succeeded" (e.g. ``200 {"Codigo": 203, "Mensaje": "..."}``). ``code`` and
+    ``api_message`` are the values read from the body; ``http_status`` is the
+    wire status.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: Any = None,
+        api_message: str | None = None,
+        http_status: int | None = None,
+        recovery_hint: str | None = None,
+        recovery: Recovery | None = None,
+        auto_repair_available: bool = False,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            recovery_hint=recovery_hint,
+            recovery=recovery,
+            auto_repair_available=auto_repair_available,
+            details=details,
+        )
+        self.code = code
+        self.api_message = api_message
+        self.http_status = http_status
+
+
+class RetryableAPIBusinessError(APIBusinessError, ServiceDownError):
+    """A body-level API error whose code the rule marks as transient (``retry_codes``).
+
+    Also a :class:`ServiceDownError`, so the default :class:`~liquid.sync.retry.RetryPolicy`
+    retries it with backoff.
+    """
+
+
+class BotChallengeError(SyncRuntimeError):
+    """A scraped page is a CAPTCHA / bot challenge or a login wall.
+
+    Liquid never solves or bypasses challenges and never retries them: the fetch
+    stops at the first challenge page. ``kind`` is ``recaptcha``, ``hcaptcha``,
+    ``turnstile``, ``cloudflare_challenge``, ``captcha_form`` or ``login``.
+    """
+
+    def __init__(self, message: str = "", *, kind: str, url: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            message,
+            recovery=Recovery(
+                hint=(
+                    "The site is asking for a human check or a sign-in. Liquid does not bypass these — "
+                    "use the site's official API/data export or get explicit permission."
+                ),
+                retry_safe=False,
+            ),
+            details={"kind": kind, "url": url, **(details or {})},
+        )
+        self.kind = kind
+        self.url = url
+
+
 class EndpointGoneError(SyncRuntimeError):
     @classmethod
     def from_response(
@@ -188,3 +254,18 @@ class VaultError(LiquidError):
 
 class ActionNotVerifiedError(LiquidError):
     pass
+
+
+class RequestBodyError(LiquidError):
+    """A write request body could not be built (bad file, bad base64, inconsistent options).
+
+    Messages never contain file contents.
+    """
+
+
+class BodyTooLargeError(RequestBodyError):
+    """The encoded request body exceeds the configured size cap."""
+
+
+class FileAccessError(RequestBodyError):
+    """A file part could not be read — missing, unreadable, or outside the allowed roots."""

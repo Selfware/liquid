@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator  # noqa: TC003
+from collections.abc import AsyncIterator, Callable  # noqa: TC003
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlparse
@@ -230,12 +230,20 @@ def _method_to_kind(method: str) -> EndpointKind:
 
 
 @asynccontextmanager
-async def managed_http_client(external: httpx.AsyncClient | None = None) -> AsyncIterator[httpx.AsyncClient]:
-    """Yield the external client if provided, otherwise create and auto-close a new one."""
+async def managed_http_client(
+    external: httpx.AsyncClient | None = None,
+    *,
+    factory: Callable[[], httpx.AsyncClient] | None = None,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Yield the external client if provided, otherwise create and auto-close a new one.
+
+    ``factory`` builds the owned client (so a configured transport / proxy /
+    request hook applies); default is a plain :class:`httpx.AsyncClient`.
+    """
     if external:
         yield external
     else:
-        client = httpx.AsyncClient()
+        client = factory() if factory is not None else httpx.AsyncClient()
         try:
             yield client
         finally:

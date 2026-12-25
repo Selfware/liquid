@@ -2,6 +2,149 @@
 
 All notable changes to Liquid will be documented in this file.
 
+## [Unreleased]
+
+## [0.70.0] - 2026-12-24
+
+### Added — single-page HTML parsing and opt-in PII masking (stage 2)
+- **Single-document HTML mode.** `html_scrape` endpoints with `transport_meta["mode"] = "page"`
+  (or a `"page": {...}` block) read one open document — a notice, a resolution, a profile —
+  without a site-specific parser: `title`, label → value `fields` (`<dl>`, two-cell table rows,
+  `<strong>Label:</strong> value`, `span.label`), data `tables` (rows keyed by header),
+  `sections` split by `h1`–`h6` (each with its own text and fields) and the readable `text`.
+  Options: `root_selector`, `drop_selectors`, `field_labels` (case/accent-insensitive picks
+  promoted to top-level keys) and `records` = `page` | `sections` | `tables`. The parser is
+  also public as `liquid.parse_page` / `PageSchema`. The robots, pacing and CAPTCHA/login
+  gates from 0.69.0 apply unchanged.
+- **Opt-in PII masking.** Built-in masker for e-mails, phone numbers and Chilean RUT/RUN
+  (check-digit validated; amounts, dates and codes are left alone): `APISchema.pii`
+  (`PIIMaskConfig` — `kinds`, `fields`, `placeholder`, `extra_patterns`) for any protocol,
+  `transport_meta["pii"]` for the HTML driver (grid, page and `sense`), and a pluggable
+  `Liquid(record_sanitizer=fn)` hook. Masking runs on raw records before mapping and caching.
+  Off by default — existing adapters are unchanged. Also `liquid.mask_pii` / `make_pii_masker`.
+
+### Changed
+- `develop` now includes the `main`-only commit 4846cae (#38: per-change human approvals and
+  the ElevenLabs knowledge preset), so `develop → main` can be released cleanly.
+
+## [0.69.0] - 2026-12-24
+
+### Added — HTTP layer and HTML-driver safety gates (stage 1)
+Lessons from the first production integration of an external government API
+(Mercado Público / ChileCompra): products can now use Liquid directly, without
+their own pacing queues, body-error parsing or client patching on top.
+
+- **Pacing without rate-limit headers.** `RateLimits.max_concurrency` (`1` = strictly
+  sequential) and `RateLimits.min_interval_seconds` (minimum gap between request starts)
+  are enforced up front by a new `RequestPacer`, shared per adapter across `fetch`,
+  `sync`, `write` and `sense` calls — whether or not the API sends `X-RateLimit-*`.
+- **Business errors in the body.** `BodyErrorRule` (on `APISchema.error_rule`, overridable
+  per `Endpoint.error_rule`) reads a code (and message) from the JSON body —
+  `200 {"Codigo": 203, "Mensaje": …}` or `500 {"Codigo": 10500, …}` — and raises
+  `APIBusinessError` with `code`, `api_message` and `http_status` instead of returning an
+  empty success. Codes in `retry_codes` raise `RetryableAPIBusinessError` (also a
+  `ServiceDownError`, so the default retry policy retries it).
+- **Per-call query params.** `Liquid.fetch(..., params={...})` (and `fetch_with_meta`)
+  passes dynamic query parameters; they are part of the cache key.
+- **Network hook points.** `Liquid(transport=…)` (any `httpx.AsyncBaseTransport`),
+  `Liquid(proxy=…)` and `Liquid(before_request=…)` (sync or async hook called with every
+  outgoing request — raise to enforce a budget) for the clients Liquid creates itself.
+- **Secret masking.** Query-string credentials (`ApiKeyAuth(query_param=…)` registers its
+  parameter; common names like `api_key`/`token` are built in) are masked as `***` in
+  httpx/Liquid log lines, `HTTPStatusError` and network-error messages, error bodies and
+  the `debug` verbosity payload.
+- **HTML driver: CAPTCHA and login gate.** reCAPTCHA, hCaptcha, Cloudflare Turnstile /
+  challenge pages, captcha forms (also when served with 403/429/503) and redirects to a
+  sign-in page stop the fetch (and `sense`) at once with `BotChallengeError` — never
+  solved, bypassed or retried; remaining detail pages are not requested.
+- **HTML driver: politeness.** robots.txt `Crawl-delay` (fractional values too) now paces
+  every request to the origin on one-off `fetch`, not only in `sense`, and across calls.
+  The detail fan-out honours `transport_meta["max_concurrency"]` /
+  `["min_interval_seconds"]` and the adapter pacer instead of a fixed 8. The User-Agent is
+  configurable (`transport_meta["user_agent"]`, a `User-Agent` header, or
+  `LIQUID_USER_AGENT`); robots.txt rules are matched against that agent's token.
+
+## [0.68.0] - 2026-11-20
+
+### Added — form, multipart and raw-binary request bodies (file uploads)
+The write path was JSON-only. It now also sends `application/x-www-form-urlencoded`,
+`multipart/form-data` (plain fields + file parts from a path, raw bytes or base64, each with
+filename and content type) and raw binary bodies (`audio/*`, `application/octet-stream` — the file
+is the body). See [docs/REQUEST_BODIES.md](docs/REQUEST_BODIES.md).
+
+- **Client API.** `Liquid.execute` / `execute_action` take `encoding`, `files`, `binary` and `query`;
+  new `Liquid.execute_endpoint` writes straight to a discovered endpoint without a pre-built action
+  (gated by `allow_write=True`, like `Liquid.write`). Plain-JSON calls are byte-for-byte unchanged.
+- **MCP.** New `liquid_request` tool (listed only with `LIQUID_ALLOW_WRITES=1`): form / multipart /
+  binary / JSON to an HTTP endpoint. `liquid_connect` and `liquid_list_adapters` now return
+  `write_endpoints` with the body types each one declares.
+- **Discovery.** `Endpoint.request_content_types` carries every request media type an OpenAPI spec
+  declares (`requestBody.content`; Swagger 2 `consumes` and `in: formData`), and
+  `request_schema` now falls back to the form / multipart / binary schema when JSON isn't offered.
+  `Endpoint.preferred_body_encoding()` tells the caller which encoding the endpoint expects; the
+  executor uses it when no `encoding` is given. Swagger 2 `formData` parameters are no longer
+  mis-filed as query parameters.
+- **Safety.** One size cap for the whole body (25 MiB default — `Liquid(max_body_bytes=…)`,
+  `LIQUID_MAX_BODY_BYTES`); file `path` parts confined to allowed roots (`Liquid(file_roots=…)`;
+  always on in the MCP server — `LIQUID_FILE_ROOTS`, default `~/.liquid/uploads`; symlinks and `..`
+  resolved); file contents never logged or echoed in errors. Oversized or disallowed bodies return
+  a failed result and send nothing. New exceptions `RequestBodyError`, `BodyTooLargeError`,
+  `FileAccessError`.
+- `adapter_to_tools` appends the expected body type to write-tool descriptions for non-JSON endpoints.
+
+### Added — HTML-grid adapter (any list/detail website as an interface)
+A website with catalog data — a news feed, a product catalogue, a job board, a
+search-results table — now maps onto the same `fetch`/`query` surface as a JSON
+API. The HTML lives only in one driver and one discovery strategy; everything
+above (mapping, query, `to_tools`, sync) is unchanged, so a scraped grid is
+indistinguishable from an API once it reaches the Fetcher.
+
+- **`HTMLScrapeDriver` (scheme `html_scrape`).** Fetches the grid page through the
+  shared httpx client (SSRF guard / redirects / pool intact), enumerates each
+  record, and — when fields live on a record's own page — fans out the N+1 detail
+  fetches concurrently. Returns the same protocol-agnostic `list[dict]` every
+  driver returns.
+- **Field-generic grid schema (`transport/_html.py`).** `fields` is an open
+  `name → FieldSpec` map with per-field `scope` (`row` = from the grid cell, no
+  extra request; `detail` = from the record page) and `multi` (join split
+  paragraphs), so the same engine extracts `{title, body, published_at}` from an
+  article and `{title, price, sku}` from a product card. The legacy news shape
+  (`heading_selector`, `text_content_selector`, …) is accepted and normalized, so
+  existing scrape schemas load unchanged.
+- **`HTMLScrapeDiscovery` + `schema_from_grid` (`discovery_method="html_scrape"`).**
+  A deterministic builder wraps a known grid schema into an adapter (no LLM); the
+  LLM-backed strategy (the "Architect") asks a model for the record container,
+  detail link, field map and a polling cron — one LLM call at discovery, zero at
+  fetch.
+- **Self-healing.** Per-field `fallback` (`og:title`/`og:image`/`h1`) recovers the
+  most fragile selectors without re-discovery; when the row selector matches
+  nothing or every record extracts empty, the driver reports `410 Gone`
+  (→ `EndpointGoneError`) — a non-retryable signal to re-discover, not a blind
+  retry.
+- **`sense` — perceive grid updates.** `HTMLScrapeDriver` also implements
+  `SenseDriver`: a delta-poll that watches record *identity* (the detail URL, else
+  a content hash — a grid has no monotonic key, new items are prepended). The
+  first poll baselines and emits nothing; each later poll yields only records not
+  seen before (fields fully extracted, detail pages fetched for new items only) as
+  `modality="data"` events. The poll interval is floored for politeness
+  (overridable per schema via `min_poll_interval`). So an agent can *watch* a news
+  feed or catalogue for new entries, not just pull it.
+- **Respects `robots.txt` + honest user-agent.** Scraping does recurring,
+  unattended traffic (sync + sense), so the driver honours the Robots Exclusion
+  Protocol by default and identifies as a real `LiquidBot/<version>` UA — never a
+  spoofed browser (honouring robots is meaningless if you lie about who you are to
+  dodge the rules aimed at you). Policy is **letter + honest token**: obey
+  Disallow/Allow and Crawl-delay written for our token (AI-specific bans like
+  `GPTBot`/`ClaudeBot` target other tokens, so don't apply by the letter); a
+  blocked grid returns `403` (→ `AuthError`), a blocked detail page is skipped,
+  and a robots `Crawl-delay` raises the sense poll floor. On by default,
+  overridable for sites you own or are entitled to scrape via
+  `LIQUID_RESPECT_ROBOTS=false` or `transport_meta["respect_robots"]=false`.
+  Empirically costs no coverage: across the 47 carried-over sources, 0 disallow
+  the `LiquidBot` token's content paths.
+- Optional `scrape` extra (`pip install 'liquid-api[scrape]'`: beautifulsoup4 +
+  lxml); BeautifulSoup is imported lazily so the core stays dependency-free.
+
 ## [0.67.0] - 2026-06-04
 
 ### Added — Email adapter (an agent's mail senses & hands)

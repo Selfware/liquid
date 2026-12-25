@@ -28,6 +28,7 @@ from liquid.auth.schemes import (
     HMACAuth,
     OAuth2Auth,
 )
+from liquid.body import DEFAULT_MAX_BODY_BYTES, BodyEncoding, BodyLimits, FilePart, RequestBody
 from liquid.cache import InMemoryCache
 from liquid.catalog import HttpCatalogRegistry
 from liquid.client import Liquid
@@ -37,15 +38,21 @@ from liquid.estimate import FetchEstimate, estimate_fetch
 from liquid.evolution import EvolutionKind, EvolutionSignal, extract_signals
 from liquid.exceptions import (
     ActionNotVerifiedError,
+    APIBusinessError,
     AuthError,
     AuthSetupError,
+    BodyTooLargeError,
+    BotChallengeError,
     DiscoveryError,
     EndpointGoneError,
     FieldNotFoundError,
+    FileAccessError,
     LiquidError,
     MappingError,
     RateLimitError,
     Recovery,
+    RequestBodyError,
+    RetryableAPIBusinessError,
     ServiceDownError,
     SyncRuntimeError,
     ToolCall,
@@ -72,11 +79,13 @@ from liquid.models import (
     AuthRequirement,
     BatchErrorPolicy,
     BatchResult,
+    BodyErrorRule,
     DeliveryResult,
     Endpoint,
     EndpointKind,
     FieldMapping,
     MappedRecord,
+    PIIMaskConfig,
     SyncConfig,
     SyncResult,
 )
@@ -120,12 +129,15 @@ from liquid.query import (
     validate_query,
 )
 from liquid.query.nl import NLCompilationCache, NLCompileError
+from liquid.runtime.pii import make_pii_masker, mask_pii
 from liquid.sense_loop import merge_senses, react
 from liquid.streaming import SSEEvent, parse_ndjson, parse_sse
 from liquid.sync.known_limits import infer_limits, lookup_known_limits
+from liquid.sync.pacing import RequestPacer
 from liquid.sync.quota import QuotaInfo
 from liquid.sync.rate_limiter import RateLimiter
 from liquid.tools import adapter_to_tools
+from liquid.transport._page import PageSchema, parse_page
 from liquid.transport.manifest import DialectManifest, register_sql_manifest
 from liquid.validation import MismatchKind, ResponseValidator, SchemaMismatchSignal
 from liquid.verbosity import VerbosityLevel, apply_verbosity
@@ -147,6 +159,8 @@ from liquid.webhooks import (
 
 __all__ = [
     "CANONICAL_INTENTS",
+    "DEFAULT_MAX_BODY_BYTES",
+    "APIBusinessError",
     "APISchema",
     "ActionConfig",
     "ActionError",
@@ -168,6 +182,11 @@ __all__ = [
     "BatchErrorPolicy",
     "BatchResult",
     "BearerAuth",
+    "BodyEncoding",
+    "BodyErrorRule",
+    "BodyLimits",
+    "BodyTooLargeError",
+    "BotChallengeError",
     "BundledAdapterRegistry",
     "CacheStore",
     "CallableBackend",
@@ -192,8 +211,10 @@ __all__ = [
     "FetchUntilResult",
     "FieldMapping",
     "FieldNotFoundError",
+    "FileAccessError",
     "FileAdapterRegistry",
     "FileAttachment",
+    "FilePart",
     "FileVault",
     "GeminiBackend",
     "GenericHMACWebhookVerifier",
@@ -222,6 +243,8 @@ __all__ = [
     "NLCompileError",
     "OAuth2Auth",
     "OpenAICompatibleBackend",
+    "PIIMaskConfig",
+    "PageSchema",
     "PaginationEnvelope",
     "PersonName",
     "Phone",
@@ -231,7 +254,11 @@ __all__ = [
     "RateLimitError",
     "RateLimiter",
     "Recovery",
+    "RequestBody",
+    "RequestBodyError",
+    "RequestPacer",
     "ResponseValidator",
+    "RetryableAPIBusinessError",
     "SSEEvent",
     "SchemaMismatchSignal",
     "SearchNLResult",
@@ -276,6 +303,8 @@ __all__ = [
     "llm_from_env",
     "load_bundled_adapter",
     "lookup_known_limits",
+    "make_pii_masker",
+    "mask_pii",
     "merge_senses",
     "normalize_datetime",
     "normalize_email",
@@ -291,6 +320,7 @@ __all__ = [
     "normalize_tags",
     "normalize_user_ref",
     "parse_ndjson",
+    "parse_page",
     "parse_sse",
     "react",
     "register_sql_manifest",

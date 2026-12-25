@@ -4,12 +4,14 @@ from liquid.models.llm import DeliveryResult, LLMResponse, MappedRecord, Message
 from liquid.models.schema import (
     APISchema,
     AuthRequirement,
+    BodyErrorRule,
     Endpoint,
     EndpointKind,
     OAuthConfig,
     PaginationType,
     Parameter,
     ParameterLocation,
+    PIIMaskConfig,
     RateLimits,
 )
 from liquid.models.sync import SyncError, SyncErrorType, SyncResult
@@ -38,6 +40,7 @@ __all__ = [
     "AuthRequirement",
     "BatchErrorPolicy",
     "BatchResult",
+    "BodyErrorRule",
     "DeliveryResult",
     "Endpoint",
     "EndpointKind",
@@ -46,6 +49,7 @@ __all__ = [
     "MappedRecord",
     "Message",
     "OAuthConfig",
+    "PIIMaskConfig",
     "PaginationType",
     "Parameter",
     "ParameterLocation",

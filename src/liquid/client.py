@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from liquid.auth.classifier import AuthClassifier, EscalationInfo
 from liquid.auth.manager import AuthManager
+from liquid.body import BodyEncoding, BodyLimits, FilePart, RequestBody
 from liquid.discovery.a2a import A2ADiscovery
 from liquid.discovery.adb import ADBDiscovery
 from liquid.discovery.bacnet import BACnetDiscovery
@@ -41,7 +43,7 @@ from liquid.exceptions import ActionNotVerifiedError, LiquidError, Recovery
 from liquid.mapping.learning import MappingLearner
 from liquid.mapping.proposer import MappingProposer
 from liquid.mapping.reviewer import MappingReview
-from liquid.models.action import ActionConfig, ActionResult
+from liquid.models.action import ActionConfig, ActionMapping, ActionResult
 from liquid.models.adapter import AdapterConfig, FieldMapping, SyncConfig
 from liquid.models.schema import APISchema, EndpointKind, SchemaDiff
 from liquid.sync.engine import SyncEngine
@@ -49,7 +51,8 @@ from liquid.sync.fetcher import Fetcher
 from liquid.sync.mapper import RecordMapper
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    import os
+    from collections.abc import Callable, Sequence
     from datetime import datetime
 
     from liquid.action.batch import BatchResult
@@ -193,7 +196,43 @@ class Liquid:
         event_store: Any | None = None,
         catalog: AdapterRegistry | None = None,
         use_bundled_adapters: bool = True,
+        max_body_bytes: int | None = None,
+        file_roots: Sequence[str | os.PathLike[str]] | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        proxy: str | None = None,
+        before_request: Callable[[httpx.Request], Any] | None = None,
+        record_sanitizer: Callable[[list[dict[str, Any]], Endpoint], list[dict[str, Any]]] | None = None,
     ) -> None:
+        # Network hook points for the clients Liquid creates itself (mutually
+        # exclusive with ``http_client``, which the caller configures):
+        # ``transport`` — your own httpx.AsyncBaseTransport; ``proxy`` — an
+        # outbound proxy URL; ``before_request`` — sync or async callable invoked
+        # with every outgoing httpx.Request just before it is sent (a budget /
+        # quota hook: raise to abort; the exception propagates unchanged).
+        # Query-string secrets are masked in logs and exception messages either way.
+        if http_client is not None and (transport is not None or proxy is not None or before_request is not None):
+            msg = "Pass either http_client or transport/proxy/before_request, not both — configure your own client."
+            raise ValueError(msg)
+        from liquid.runtime.redact import install_log_redaction
+
+        install_log_redaction()
+        self._client_kwargs: dict[str, Any] = {}
+        if transport is not None:
+            # Liquid opens and closes a client per call; the caller's transport
+            # outlives those clients, so they must not close it (the caller does).
+            self._client_kwargs["transport"] = _SharedTransport(transport)
+        if proxy is not None:
+            self._client_kwargs["proxy"] = proxy
+        if before_request is not None:
+            self._client_kwargs["event_hooks"] = {"request": [_async_hook(before_request)]}
+        self._pacers: dict[str, Any] = {}
+        # Optional hook over raw fetched records (PII masking, redaction, …),
+        # applied after the adapter's own ``schema.pii`` masking, before mapping/caching.
+        self.record_sanitizer = record_sanitizer
+        # Caps for non-JSON write bodies (uploads): total size (default 25 MiB) and, when
+        # ``file_roots`` is given, the only directories a file *path* may be read from.
+        # ``None`` roots = unrestricted (trusted in-process caller); the MCP server always sets roots.
+        self._body_limits = BodyLimits.build(max_bytes=max_body_bytes, allowed_roots=file_roots)
         self.llm = llm
         self.vault = vault
         self.sink = sink
@@ -238,6 +277,47 @@ class Liquid:
         from liquid.action.proposer import ActionProposer
 
         self._action_proposer = ActionProposer(llm, knowledge)
+
+    def _new_http_client(self) -> httpx.AsyncClient:
+        """A fresh client with the configured transport / proxy / request hook."""
+        return httpx.AsyncClient(**self._client_kwargs)
+
+    def _pacer_for(self, config: AdapterConfig) -> Any:
+        """The adapter's shared :class:`~liquid.sync.pacing.RequestPacer`, or ``None``.
+
+        One pacer per adapter, reused across calls, so ``max_concurrency`` and
+        ``min_interval_seconds`` hold across separate ``fetch`` calls too.
+        """
+        from liquid.sync.pacing import RequestPacer
+
+        limits = config.schema_.rate_limits
+        if limits is None or (limits.max_concurrency is None and not limits.min_interval_seconds):
+            self._pacers.pop(config.config_id, None)
+            return None
+        wanted = (limits.max_concurrency, float(limits.min_interval_seconds or 0.0))
+        pacer = self._pacers.get(config.config_id)
+        if pacer is None or (pacer.max_concurrency, pacer.min_interval_seconds) != wanted:
+            pacer = RequestPacer(max_concurrency=wanted[0], min_interval_seconds=wanted[1])
+            self._pacers[config.config_id] = pacer
+        return pacer
+
+    def _sanitizer_for(self, config: AdapterConfig) -> Any:
+        """Compose the adapter's PII masking (``schema.pii``) and ``record_sanitizer``."""
+        from liquid.runtime.pii import masker_from_config
+
+        masker = masker_from_config(config.schema_.pii)
+        custom = self.record_sanitizer
+        if masker is None and custom is None:
+            return None
+
+        def sanitize(records: list[dict[str, Any]], endpoint: Endpoint) -> list[dict[str, Any]]:
+            if masker is not None:
+                records = masker(records)
+            if custom is not None:
+                records = custom(records, endpoint)
+            return records
+
+        return sanitize
 
     def _dispatch_evolution_signals(self, signals: list[Any]) -> None:
         """Fire the user-provided ``on_evolution`` callback for each signal.
@@ -357,7 +437,7 @@ class Liquid:
             url = fp.normalized_url
 
         probe_auth = await self._build_probe_auth(credentials)
-        client = self._http_client or httpx.AsyncClient()
+        client = self._http_client or self._new_http_client()
         try:
             pipeline = DiscoveryPipeline(
                 [
@@ -522,7 +602,7 @@ class Liquid:
         _ = max_tokens  # accepted for API symmetry; see docstring
         for ep in config.sync.endpoints:
             await self._ensure_rate_limit_seeded(config, ep)
-        client = self._http_client or httpx.AsyncClient()
+        client = self._http_client or self._new_http_client()
         try:
             fetcher = Fetcher(
                 http_client=client,
@@ -530,6 +610,9 @@ class Liquid:
                 adapter_id=config.config_id,
                 rate_limiter=self.rate_limiter,
                 telemetry=self.telemetry,
+                pacer=self._pacer_for(config),
+                error_rule=config.schema_.error_rule,
+                sanitizer=self._sanitizer_for(config),
             )
             mapper = RecordMapper(config.mappings)
             engine = SyncEngine(
@@ -671,11 +754,16 @@ class Liquid:
         include_meta: bool | None = None,
         verbosity: VerbosityLevel = "normal",
         auto_repair: bool = True,
+        params: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]] | dict[str, Any]:
         """Fetch data through an adapter — the primary way agents get data.
 
         If endpoint is None, fetches from the first endpoint in sync config.
         Returns mapped records as plain dicts.
+
+        ``params`` are per-call query parameters (``{"fecha": "24122026",
+        "estado": "activas"}``), merged over pagination params and folded into
+        the cache key, so calls with different params never share a cache entry.
 
         Cache behavior:
         - cache=False: bypass cache for this call
@@ -701,6 +789,7 @@ class Liquid:
 
         from liquid.cache.ttl import parse_ttl
         from liquid.discovery.utils import managed_http_client
+        from liquid.runtime.redact import redact_url
 
         ep_path = endpoint or config.sync.endpoints[0]
         target_ep = next((ep for ep in config.schema_.endpoints if ep.path == ep_path), None)
@@ -722,7 +811,7 @@ class Liquid:
             cache_ttl_override[ep_path] = parse_ttl(cache)
 
         t0 = _time.perf_counter()
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             from liquid.sync.selector import EnvelopeSelector
 
             fetcher = Fetcher(
@@ -734,11 +823,15 @@ class Liquid:
                 cache_ttl_override=cache_ttl_override,
                 rate_limiter=self.rate_limiter,
                 telemetry=self.telemetry,
+                pacer=self._pacer_for(config),
+                error_rule=config.schema_.error_rule,
+                sanitizer=self._sanitizer_for(config),
             )
             result = await fetcher.fetch(
                 endpoint=target_ep,
                 base_url=config.schema_.source_url,
                 auth_ref=config.auth_ref,
+                extra_params=params,
                 auth_scheme=config.auth_scheme,
                 expected_api_version=config.schema_.api_version,
             )
@@ -833,7 +926,7 @@ class Liquid:
                 if raw_response is not None:
                     response_headers = dict(raw_response.headers) if getattr(raw_response, "headers", None) else {}
                     request_obj = getattr(raw_response, "request", None)
-                    request_url = str(request_obj.url) if request_obj is not None else None
+                    request_url = redact_url(request_obj.url) if request_obj is not None else None
                 else:
                     from_cache = cache_store is not None
                 debug_info: dict[str, Any] = {
@@ -900,13 +993,16 @@ class Liquid:
             )
 
         await self._ensure_rate_limit_seeded(config, ep_path)
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             fetcher = Fetcher(
                 http_client=client,
                 vault=self.vault,
                 adapter_id=config.config_id,
                 rate_limiter=self.rate_limiter,
                 telemetry=self.telemetry,
+                pacer=self._pacer_for(config),
+                error_rule=config.schema_.error_rule,
+                sanitizer=self._sanitizer_for(config),
             )
             wire = await fetcher.write(
                 endpoint=target_ep,
@@ -976,13 +1072,14 @@ class Liquid:
             )
 
         async def _iter() -> Any:
-            async with managed_http_client(self._http_client) as client:
+            async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
                 fetcher = Fetcher(
                     http_client=client,
                     vault=self.vault,
                     adapter_id=config.config_id,
                     rate_limiter=self.rate_limiter,
                     telemetry=self.telemetry,
+                    pacer=self._pacer_for(config),
                 )
                 stream = await fetcher.sense(
                     endpoint=target_ep,
@@ -1085,7 +1182,7 @@ class Liquid:
         await self._ensure_rate_limit_seeded(config, ep_path)
 
         async def _iter() -> Any:
-            async with managed_http_client(self._http_client) as client:
+            async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
                 headers: dict[str, str] = {}
                 auth: httpx.Auth | None = None
                 if config.auth_scheme is not None:
@@ -1139,6 +1236,7 @@ class Liquid:
         summary: bool = False,
         max_tokens: int | None = None,
         cache: int | str | bool | None = None,
+        params: dict[str, Any] | None = None,
     ) -> FetchResponse:
         """Fetch with agent-friendly metadata and context-window controls.
 
@@ -1161,7 +1259,7 @@ class Liquid:
             select_fields,
         )
 
-        records = await self.fetch(config, endpoint, cache=cache, include_meta=False)
+        records = await self.fetch(config, endpoint, cache=cache, include_meta=False, params=params)
         total = len(records)
 
         if summary:
@@ -1865,6 +1963,10 @@ class Liquid:
         max_tokens: int | None = None,
         include_meta: bool | None = None,
         verbosity: VerbosityLevel = "normal",
+        encoding: BodyEncoding | str | None = None,
+        files: Sequence[FilePart | dict[str, Any]] | None = None,
+        binary: FilePart | dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
     ) -> ActionResult:
         """Execute a write action by action_id.
 
@@ -1882,6 +1984,21 @@ class Liquid:
         - verbosity: shape ``response_body`` for the caller's context
           budget — ``"terse"``, ``"normal"`` (default), ``"full"``, or
           ``"debug"``. Matches the semantics of :meth:`fetch`.
+
+        Request-body encoding (JSON unless asked otherwise; ``data`` always carries the
+        plain fields):
+        - encoding: ``"json"`` | ``"form"`` | ``"multipart"`` | ``"binary"``. Omitted, it is
+          implied by ``files`` / ``binary``, else by the endpoint's declared content type
+          (``Endpoint.request_content_types``), else JSON.
+        - files: multipart file parts — each ``{"field", "path" | "content" | "content_base64",
+          "filename", "content_type"}`` (or a :class:`~liquid.body.FilePart`).
+        - binary: a raw body — one file part sent as the whole request body (``audio/*``,
+          ``application/octet-stream`` …); its ``content_type`` becomes the Content-Type.
+        - query: URL query parameters (e.g. ``{"model": "nova-2"}`` for a raw upload).
+
+        Bodies are capped (``Liquid(max_body_bytes=...)``, default 25 MiB) and file paths are
+        confined to ``Liquid(file_roots=...)`` when set; an oversized or disallowed body
+        returns a failed result without sending anything. File contents are never logged.
         """
         action = next((a for a in config.actions if a.action_id == action_id), None)
         if action is None:
@@ -1893,19 +2010,120 @@ class Liquid:
                 f"Action {action_id} has not been verified. Call create_adapter() with verified actions to approve."
             )
 
+        return await self._run_action(
+            config,
+            action,
+            data,
+            idempotency_key,
+            max_tokens=max_tokens,
+            include_meta=include_meta,
+            body=_build_request_body(encoding, files, binary, query),
+        )
+
+    async def execute_endpoint(
+        self,
+        config: AdapterConfig,
+        endpoint: str,
+        data: dict[str, Any] | None = None,
+        *,
+        method: str | None = None,
+        allow_write: bool = False,
+        idempotency_key: str | None = None,
+        max_tokens: int | None = None,
+        include_meta: bool | None = None,
+        encoding: BodyEncoding | str | None = None,
+        files: Sequence[FilePart | dict[str, Any]] | None = None,
+        binary: FilePart | dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
+    ) -> ActionResult:
+        """Send a write request straight to a discovered endpoint — no pre-built action needed.
+
+        Like :meth:`execute` (same body encodings, caps and result), but addressed by
+        endpoint path (+ optional ``method``) instead of an ``action_id``. If the adapter has
+        a verified action for the endpoint its field mappings are used; otherwise every key
+        of ``data`` is sent as a body field with the same name (path ``{placeholders}`` are
+        filled from ``data`` and not repeated in the body).
+
+        Off by default, like :meth:`write`: pass ``allow_write=True`` to permit the mutation.
+        """
+        if not allow_write:
+            raise LiquidError(
+                "Writes are disabled by default. Pass allow_write=True to permit this request.",
+                recovery=Recovery(
+                    hint="This will modify data in the target service — set allow_write=True to proceed.",
+                    retry_safe=False,
+                ),
+            )
+        candidates = [
+            ep
+            for ep in config.schema_.endpoints
+            if ep.path == endpoint and (method is None or ep.method == method.upper())
+        ]
+        writable = [ep for ep in candidates if ep.method.upper() not in ("GET", "HEAD", "OPTIONS")]
+        if not writable:
+            label = f"{method.upper()} " if method else ""
+            msg = f"No write endpoint {label}{endpoint} in adapter schema"
+            raise ValueError(msg)
+        if len(writable) > 1:
+            methods = sorted(ep.method for ep in writable)
+            msg = f"Endpoint {endpoint} has several write methods {methods}; pass method="
+            raise ValueError(msg)
+        target = writable[0]
+
+        data = data or {}
+        action = next(
+            (
+                a
+                for a in config.actions
+                if a.endpoint_path == target.path and a.endpoint_method == target.method and a.verified_by
+            ),
+            None,
+        )
+        if action is None:
+            path_params = set(re.findall(r"\{(\w+)\}", target.path))
+            action = ActionConfig(
+                endpoint_path=target.path,
+                endpoint_method=target.method,
+                mappings=[
+                    ActionMapping(source_field=k, target_path=k, confidence=1.0) for k in data if k not in path_params
+                ],
+                verified_by="execute_endpoint",
+            )
+        return await self._run_action(
+            config,
+            action,
+            data,
+            idempotency_key,
+            max_tokens=max_tokens,
+            include_meta=include_meta,
+            body=_build_request_body(encoding, files, binary, query),
+        )
+
+    async def _run_action(
+        self,
+        config: AdapterConfig,
+        action: ActionConfig,
+        data: dict[str, Any],
+        idempotency_key: str | None,
+        *,
+        max_tokens: int | None,
+        include_meta: bool | None,
+        body: RequestBody | None,
+    ) -> ActionResult:
         await self._ensure_rate_limit_seeded(config, action.endpoint_path)
 
         from liquid.action.executor import ActionExecutor
         from liquid.discovery.utils import managed_http_client
         from liquid.sync.retry import WRITE_RETRY_DEFAULTS
 
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             executor = ActionExecutor(
                 http_client=client,
                 vault=self.vault,
                 retry_policy=self._retry_policy or WRITE_RETRY_DEFAULTS,
                 rate_limiter=self.rate_limiter,
                 adapter_id=config.config_id,
+                body_limits=self._body_limits,
             )
             result = await executor.execute(
                 action=action,
@@ -1913,6 +2131,7 @@ class Liquid:
                 schema=config.schema_,
                 auth_ref=config.auth_ref,
                 idempotency_key=idempotency_key,
+                body=body,
             )
 
         if self.normalize_output and result.response_body is not None:
@@ -2028,6 +2247,11 @@ class Liquid:
         action: str,
         data: dict[str, Any],
         idempotency_key: str | None = None,
+        *,
+        encoding: BodyEncoding | str | None = None,
+        files: Sequence[FilePart | dict[str, Any]] | None = None,
+        binary: FilePart | dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
     ) -> ActionResult:
         """Convenience: find action by 'METHOD /path' string and execute.
 
@@ -2052,7 +2276,16 @@ class Liquid:
             msg = f"Action '{action}' not found in adapter config"
             raise ValueError(msg)
 
-        return await self.execute(config, matched.action_id, data, idempotency_key)
+        return await self.execute(
+            config,
+            matched.action_id,
+            data,
+            idempotency_key,
+            encoding=encoding,
+            files=files,
+            binary=binary,
+            query=query,
+        )
 
     async def execute_batch(
         self,
@@ -2086,13 +2319,14 @@ class Liquid:
 
         error_policy = BatchErrorPolicy(on_error)
 
-        async with managed_http_client(self._http_client) as client:
+        async with managed_http_client(self._http_client, factory=self._new_http_client) as client:
             executor = ActionExecutor(
                 http_client=client,
                 vault=self.vault,
                 retry_policy=self._retry_policy or WRITE_RETRY_DEFAULTS,
                 rate_limiter=self.rate_limiter,
                 adapter_id=config.config_id,
+                body_limits=self._body_limits,
             )
             batch_executor = BatchExecutor(
                 executor=executor,
@@ -2265,6 +2499,23 @@ class Liquid:
             )
 
 
+def _build_request_body(
+    encoding: BodyEncoding | str | None,
+    files: Sequence[FilePart | dict[str, Any]] | None,
+    binary: FilePart | dict[str, Any] | None,
+    query: dict[str, Any] | None,
+) -> RequestBody | None:
+    """Assemble the optional non-JSON body options; ``None`` keeps the plain JSON path."""
+    if encoding is None and not files and binary is None and not query:
+        return None
+    return RequestBody(
+        encoding=BodyEncoding(encoding) if encoding is not None else None,
+        files=[f if isinstance(f, FilePart) else FilePart(**f) for f in files or []],
+        binary=binary if binary is None or isinstance(binary, FilePart) else FilePart(**binary),
+        query=query or {},
+    )
+
+
 def _repair_actions(
     actions: list[ActionConfig],
     diff: SchemaDiff,
@@ -2293,3 +2544,28 @@ def _repair_actions(
             repaired.append(action)
 
     return repaired
+
+
+def _async_hook(fn: Callable[[httpx.Request], Any]) -> Callable[[httpx.Request], Any]:
+    """Adapt a sync-or-async ``before_request`` callable to an httpx async event hook."""
+    import inspect
+
+    async def hook(request: httpx.Request) -> None:
+        result = fn(request)
+        if inspect.isawaitable(result):
+            await result
+
+    return hook
+
+
+class _SharedTransport(httpx.AsyncBaseTransport):
+    """Delegates to a caller-owned transport without closing it on client close."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:  # the caller owns the inner transport's lifecycle
+        return None
