@@ -135,6 +135,11 @@ dev = [
     "amqtt>=0.11",
 ]
 
+# `uv sync --frozen` (setup of the distributed CI pool, .selfware/ci.yaml) installs only the default `dev` group,
+# not extras. The group points at the `dev` extra, so the list of tools lives in one place.
+[dependency-groups]
+dev = ["liquid-api[dev]"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
