@@ -1,8 +1,10 @@
-# Checks of the distributed CI pool (schema selfware.ci/v1). .github/workflows/ci.yml stays the main gate; the
-# `lint` and `test` commands repeat it (tests/test_selfware_ci.py keeps them equal).
+# Checks of the distributed CI pool (schema selfware.ci/v1). The pool is the live gate and reports
+# `selfware-ci/verify`; .github/workflows/ci.yml is a manual fallback with the same `lint` and `test` commands
+# (tests/test_selfware_ci.py keeps them equal).
 # Several matching rules give the union of their steps; a path without a rule runs `fallback`.
 # `setup: uv` is `uv sync --frozen`: ruff and pytest come from the default `dev` dependency group and uv.lock.
-# `run` has no network: tests that reach public services skip themselves there and run in Actions only.
+# `run` has no network: tests that reach public services skip themselves there and run only in Actions
+# (publish.yml on a release tag, or ci.yml started by hand).
 schema: selfware.ci/v1
 rules:
   - paths: ["docs/**", "*.md"]
