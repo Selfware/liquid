@@ -11,6 +11,7 @@ import yaml
 ROOT = Path(__file__).parent.parent
 CONFIG = yaml.safe_load((ROOT / ".selfware/ci.yaml").read_text(encoding="utf-8"))
 STEPS = CONFIG["steps"]
+WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
 
 
 def test_rules_and_step_classes():
@@ -24,9 +25,13 @@ def test_rules_and_step_classes():
     }
 
 
+def test_actions_workflow_is_a_manual_fallback():
+    # YAML 1.1 reads the bare key `on` as the boolean True.
+    assert WORKFLOW[True] == {"workflow_dispatch": None}
+
+
 def test_commands_repeat_the_actions_workflow():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    actions = [step["run"] for step in workflow["jobs"]["test"]["steps"] if step.get("run", "").startswith(".venv/")]
+    actions = [step["run"] for step in WORKFLOW["jobs"]["test"]["steps"] if step.get("run", "").startswith(".venv/")]
     assert STEPS["lint"]["run"] + STEPS["test"]["run"] == actions
 
 
