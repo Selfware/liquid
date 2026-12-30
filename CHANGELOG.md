@@ -4,6 +4,48 @@ All notable changes to Liquid will be documented in this file.
 
 ## [Unreleased]
 
+## [0.71.0] - 2026-12-30
+
+### Added — read-only commerce layer (`liquid.commerce`)
+One connection layer to any shop, whether or not it speaks UCP, returning a single
+normalised `Offer` contract and a structured channel `probe`.
+- **`Offer` contract.** `source`, `seller {name, domain, country?, tax_id?}`,
+  `item {ref, title, variant?, gtin?, unit?, qty}`, `unit_price {amount: int, currency}` in
+  ISO 4217 minor units (0 decimals for JPY, 2 for USD/EUR, 3 for KWD/BHD — never `float`),
+  `shipping | None`, `tax {amount?, currency?, included?}`, `valid_until`, `availability`
+  (`in_stock | out_of_stock | held | on_request | unknown`), `unknowns` (what the shop didn't
+  say — never turned into `0`) and `provenance {kind, url, tool, fetched_at, response_sha256,
+  ucp_version?}`. Prices that aren't exact integer minor units are rejected and counted.
+- **UCP shops over MCP and REST.** Reads `https://<shop>/.well-known/ucp` (list and older
+  nested profile forms), negotiates `2026-01-23`, `2026-04-08` or `2026-08-25`, and reads the
+  catalog (`search_catalog`, `lookup_catalog`, `get_product`) over the declared MCP endpoint
+  (JSON-RPC `tools/call`) or REST endpoint (`POST /catalog/search` …). The endpoint must be on
+  the shop's domain or an explicitly allowlisted platform. Policy links in the catalog are
+  returned alongside the offers.
+- **Shops without UCP: WooCommerce Store API.** Reads the open catalog at
+  `/wp-json/wc/store/v1/products`, rescales prices from `currency_minor_unit` to ISO minor
+  units exactly, maps stock to `availability`. `CommerceLayer` tries UCP first, then the
+  non-UCP adapters; new readers plug in with `register()` and no caller changes.
+- **Probe as an event.** `CommerceLayer.probe(domain)` never raises for shop problems: it
+  returns `ChannelProbe` (`ready`, `no_protocol`, `unsupported_version`, `closed_host`,
+  `refused`, `foreign_endpoint`, `robots_disallowed`, `challenge`, `busy`, `unreachable`, …)
+  with the protocol, transport, version, reason and per-adapter attempts; `as_event()` gives
+  the flat record for channel-health and comparison sensors.
+- **Hard limits.** Strictly read-only: checkout, order, cart and payment operations are not
+  in the closed allowlists in code and never reach the network (settings can only narrow the
+  lists). HTTPS on port 443 only, `trust_env=False`, closed hosts refused before DNS (Mercado
+  Libre / Mercado Livre domains built in), any non-public resolved address refused and the
+  connection pinned to the checked IP, no redirect for the UCP profile and at most two for
+  catalog/MCP calls with every hop re-checked, 10 s per request, 128 KB per profile and 1 MB
+  per catalog, `Retry-After` honoured, robots.txt respected, CAPTCHA and login walls stop the
+  read with `BotChallengeError` semantics. No country-specific values in the layer.
+
+### Changed
+- `SSRFGuardTransport` gains `pin=True` (connect to the checked IP, keeping `Host` and TLS
+  SNI — closes the DNS-rebinding window), `strict=True` (`is_non_public_ip`: also CGNAT,
+  IPv4-mapped/NAT64 forms, 6to4, Teredo) and an injectable `resolver`. Defaults unchanged.
+- `liquid.normalize.money.currency_exponent()` exposes the ISO 4217 minor-unit exponent.
+
 ## [0.70.0] - 2026-12-24
 
 ### Added — single-page HTML parsing and opt-in PII masking (stage 2)
