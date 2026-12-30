@@ -1,6 +1,6 @@
 [project]
 name = "liquid-api"
-version = "0.70.0"
+version = "0.71.0"
 description = "Connect your AI agent to anything — no connector to write or maintain. One fetch/query/write/sense API over web APIs, databases, agents, IoT, and industrial/OT (Modbus/OPC UA/BACnet)."
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -134,6 +134,11 @@ dev = [
     # In-process MQTT broker for the live MQTT round-trip test (self-skips if absent).
     "amqtt>=0.11",
 ]
+
+# `uv sync --frozen` (setup of the distributed CI pool, .selfware/ci.yaml) installs only the default `dev` group,
+# not extras. The group points at the `dev` extra, so the list of tools lives in one place.
+[dependency-groups]
+dev = ["liquid-api[dev]"]
 
 [build-system]
 requires = ["hatchling"]

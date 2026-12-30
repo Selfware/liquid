@@ -54,6 +54,11 @@ class Money(BaseModel):
     original: dict[str, Any] = Field(default_factory=dict, exclude=True)
 
 
+def currency_exponent(currency: str) -> int:
+    """ISO 4217 minor-unit exponent: 0 (JPY), 3 (KWD, BHD), otherwise 2 (USD, EUR)."""
+    return _decimals_for(currency)
+
+
 def _decimals_for(currency: str) -> int:
     c = currency.upper()
     if c in _ZERO_DECIMAL_CURRENCIES:
